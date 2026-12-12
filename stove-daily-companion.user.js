@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Stove Daily Companion
 // @namespace    stove-daily-companion
-// @version      1.0.18
+// @version      1.0.19
 // @updateURL    https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @downloadURL  https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @supportURL   https://github.com/mihile/stove-daily-companion/issues
@@ -637,7 +637,7 @@
       },
       get waitMs() {
         return opened.some((entry) => entry.helperKey)
-          ? 22000
+          ? 14000
           : opened.some((entry) => entry.needsLoad)
             ? 10000
             : 750;
@@ -663,18 +663,18 @@
         for (const entry of opened) {
           if (!entry.helperKey) continue;
           const request = GM_getValue(entry.helperKey, null);
-          if (request?.phase === "dismissed") continue;
+          if (gameVisitFinished(request)) continue;
           return request?.phase === "ready"
-            ? "게임 창은 열렸지만 약관 안내의 닫기를 확인하지 못했습니다. 다시 시도하세요."
+            ? "게임 창은 열렸지만 방문 반영을 확인하지 못했습니다."
             : "게임 창 자동 처리가 시작되지 않았습니다. 탭스 페이지의 스크립트 실행 허용 상태를 확인하세요.";
         }
         return null;
       },
-      get dismissed() {
+      get gameFinished() {
         return opened.some(
           (entry) =>
             entry.helperKey &&
-            GM_getValue(entry.helperKey, null)?.phase === "dismissed",
+            gameVisitFinished(GM_getValue(entry.helperKey, null)),
         );
       },
       closeOpened,
@@ -751,6 +751,20 @@
       .flatMap((panel) => buttons(panel))
       .find((button) => enabled(button) && text(button) === "닫기");
   }
+  function gameVisitFinished(request) {
+    return request?.phase === "dismissed" || request?.phase === "consentShown";
+  }
+  function gameConsentShown() {
+    // 새 약관 안내에는 닫기가 없다. 동의나 확인 없이 방문 창만 정리한다.
+    return [
+      ...document.querySelectorAll('.taps-dialog-panel[role="alertdialog"]'),
+    ].some(
+      (panel) =>
+        visible(panel) &&
+        text(panel.querySelector("h4")) === "약관동의" &&
+        text(panel).includes("서비스이용약관"),
+    );
+  }
   async function runGameVisit(
     close = () => window.close(),
     reload = () => location.reload(),
@@ -759,7 +773,7 @@
     // 새 탭 초기 저장소 동기화가 끝나기 전에 요청이 없다고 종료하지 않는다.
     const visit = await waitFor(gameVisitRequest, 3000);
     if (!visit) return;
-    let dismissed = false,
+    let finished = false,
       navigating = false;
     const started = Date.now();
     try {
@@ -767,21 +781,21 @@
         GM_setValue(visit.key, { ...visit.request, phase: "ready" });
       // 이 실행에서 연 방문 창만 처리한다. 동의·계속하기 버튼은 누르지 않는다.
       while (GM_getValue(visit.key, null) && gameVisitActive(visit.request)) {
-        if (!dismissed) {
+        if (!finished) {
           const button = gameConsentClose();
-          if (button) {
-            button.click();
-            dismissed = true;
+          if (button || gameConsentShown()) {
+            button?.click();
+            finished = true;
             if (GM_getValue(visit.key, null))
               GM_setValue(visit.key, {
                 ...GM_getValue(visit.key),
-                phase: "dismissed",
+                phase: button ? "dismissed" : "consentShown",
               });
           }
         }
         const current = GM_getValue(visit.key, null);
         if (
-          !dismissed &&
+          !finished &&
           Date.now() - started >= 6000 &&
           current &&
           !current.reloaded
@@ -831,7 +845,12 @@
       await waitForButton(
         read,
         (button) => {
-          if (ready(button) || tabs.dismissed || tabs.gameClosed || tabs.error)
+          if (
+            ready(button) ||
+            tabs.gameFinished ||
+            tabs.gameClosed ||
+            tabs.error
+          )
             return true;
           tabs.refreshUnstarted();
           return false;
@@ -839,7 +858,7 @@
         tabs.waitMs,
       );
       if (tabs.error) return tabs.error;
-      if ((tabs.dismissed || tabs.gameClosed) && !ready(read())) {
+      if ((tabs.gameFinished || tabs.gameClosed) && !ready(read())) {
         // 사이트가 미션 창으로 돌아온 뒤에만 버튼을 바꾸는 경우가 있다.
         tabs.closeOpened();
         if (!session || !document.hidden)
@@ -847,8 +866,14 @@
       }
       if (!(await closeOfferwall()))
         throw new Error("게임 목록 팝업 닫기 실패");
-      if (text(read()) !== "받기" && !done(read()) && tabs.problem)
-        return result("확인 필요", tabs.problem);
+      const issue = tabs.problem;
+      if (!ready(read()) && issue)
+        return session
+          ? {
+              ...result("갱신 대기", "게임 방문 후 보상 다시 확인"),
+              visitIssue: issue,
+            }
+          : result("확인 필요", issue);
     } finally {
       if (session) tabs.closeOpened();
       else tabs.dispose();
@@ -913,7 +938,8 @@
         if (text(read()) === "받기") return await receive();
         return result(
           "확인 필요",
-          "방문 반영을 확인하지 못했습니다. 다시 시도하세요.",
+          job.items?.[task.id]?.visitIssue ||
+            "방문 반영을 확인하지 못했습니다. 다시 시도하세요.",
         );
       }
       return result(
@@ -1128,7 +1154,15 @@
           visitSession,
         });
         if (!value) return null;
-        if (value.state === "갱신 대기") visited[task.id] = true;
+        if (value.state === "갱신 대기") {
+          visited[task.id] = true;
+          if (job.refreshed) {
+            value.state = "확인 필요";
+            value.detail =
+              value.visitIssue ||
+              "방문 반영을 확인하지 못했습니다. 다시 시도하세요.";
+          }
+        }
         items[task.id] = value;
         save();
         if (dialogs().length) {
@@ -1798,7 +1832,7 @@
     panel.style.cssText =
       "position:fixed;left:16px;bottom:16px;box-sizing:border-box;width:350px;max-width:calc(100vw - 32px);max-height:85vh;overflow:auto;padding:12px;background:#20242c;color:white;z-index:999998;border-radius:10px;font:13px/1.5 sans-serif;box-shadow:0 2px 12px #0006";
     const title = document.createElement("strong");
-    title.textContent = "Stove Daily Companion · 1.0.18";
+    title.textContent = "Stove Daily Companion · 1.0.19";
     panel.append(title);
     summary = document.createElement("div");
     summary.textContent =

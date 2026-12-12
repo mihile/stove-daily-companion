@@ -1935,7 +1935,7 @@ function drawFixture(
       assert.equal(value.state, "확인 필요");
       assert(
         value.detail.includes(
-          phase === "ready" ? "약관 안내의 닫기" : "자동 처리가 시작되지",
+          phase === "ready" ? "게임 창은 열렸지만" : "자동 처리가 시작되지",
         ),
       );
       assert.equal(opened, phase === "ready" ? 1 : 2);
@@ -2256,6 +2256,85 @@ function drawFixture(
     assert(fallback.length);
     f.close();
   });
+  const consentMarkup =
+    '<div class="taps-dialog-panel" role="alertdialog" aria-modal="true"><h4>약관 동의</h4><p>한 번만 동의하면 계속 플레이할 수 있어요.</p><label><input type="checkbox">아래 내용에 모두 동의 합니다.</label><button>[필수] 서비스 이용약관</button><button disabled>확인</button></div><button>패널 닫기</button>';
+  await test("12월 탭스 약관은 조작 없이 로드만 알리고 게임 창 정리", async () => {
+    const f = gameVisitFixture(consentMarkup);
+    let clicks = 0,
+      closed = 0,
+      reloads = 0,
+      phase;
+    f.doc.addEventListener("click", () => clicks++);
+    const timer = f.w.setTimeout;
+    f.w.setTimeout = (fn, ms) =>
+      timer(() => {
+        phase = f.store.get(f.key).phase;
+        f.store.delete(f.key);
+        fn();
+      }, ms);
+    await f.h.runGameVisit(
+      () => closed++,
+      () => reloads++,
+    );
+    assert.equal(phase, "consentShown");
+    assert.equal(closed, 1);
+    assert.equal(reloads, 0);
+    assert.equal(clicks, 0);
+    assert.equal(f.doc.querySelector("input").checked, false);
+    f.close();
+  });
+  for (const phase of ["consentShown", "ready"]) {
+    await test(`게임 창 ${phase} / 첫 화면 그대로여도 새로고침 후 실제 받기로 수령`, async () => {
+      const f = tapsFixture(),
+        key = "stove_daily_v2:parent";
+      const task = f.h.discoverClickMissions()[0];
+      const b = f.h.missionButton(task.name);
+      let visits = 0,
+        claims = 0,
+        closes = 0,
+        reloads = 0;
+      f.w.open = () => null;
+      f.w.GM_openInTab = (url) => {
+        const helper =
+          "stove_daily_v2:visit:" + new URL(url).hash.split("=")[1];
+        f.store.set(helper, { ...f.store.get(helper), phase });
+        return {
+          close() {
+            closes++;
+          },
+        };
+      };
+      b.onclick = () => {
+        if (b.textContent === "미션하기") {
+          visits++;
+          f.w
+            .open("", "stove-h5-106431")
+            .location.replace(
+              "https://store.onstove.com/taps/106431?entry=flakeshop_mission",
+            );
+        } else {
+          claims++;
+          b.textContent = "받기 완료";
+        }
+      };
+      const start = f.w.Date.now();
+      const reload = () => {
+        reloads++;
+      };
+      await f.h.runMissionBatch(f.store.get(key), undefined, reload);
+      if (phase === "consentShown") assert(f.w.Date.now() - start < 1500);
+      assert.equal(f.store.get(key).items[task.id].state, "갱신 대기");
+      assert.equal(claims, 0);
+      assert.equal(closes, 1);
+      b.textContent = "받기";
+      await f.h.runMissionBatch(f.store.get(key), undefined, reload);
+      assert.equal(f.store.get(key).items[task.id].state, "완료됨");
+      assert.equal(visits, 1);
+      assert.equal(claims, 1);
+      assert.equal(reloads, 1);
+      f.close();
+    });
+  }
   await test("공지사항에서 선택 금액 전달 및 활성 새 탭", async () => {
     const f = fixture("", {
       url: "https://lostark.game.onstove.com/News/Notice/List",
