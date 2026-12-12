@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Stove Daily Companion
 // @namespace    stove-daily-companion
-// @version      1.0.17
+// @version      1.0.18
 // @updateURL    https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @downloadURL  https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @supportURL   https://github.com/mihile/stove-daily-companion/issues
@@ -67,6 +67,7 @@
     );
   const done = (b) => /^(받기완료|완료|수령완료|참여완료|받음)$/.test(text(b));
   const result = (state, detail = "") => ({ state, detail });
+  const elapsed = (start) => ((Date.now() - start) / 1000).toFixed(1) + "초";
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   function dateParts() {
     return Object.fromEntries(
@@ -140,7 +141,7 @@
       pendingVisit: task.id,
       items: {
         ...job.items,
-        [task.id]: result("갱신 대기", "방문 후 미션 페이지에서 다시 확인"),
+        [task.id]: result("갱신 대기", "방문 중 · 수령 가능 여부 확인"),
       },
       visitedItems: { ...job.visitedItems, [task.id]: true },
     });
@@ -192,6 +193,42 @@
     } while (Date.now() < end);
     return null;
   }
+  // 배경 탭에서도 버튼이 바뀌면 타이머를 기다리지 않고 확인한다.
+  // 다른 탭에서 온 알림이나 중단 요청은 기존처럼 주기적으로 확인한다.
+  async function waitForButton(read, test, ms) {
+    const end = Date.now() + ms;
+    for (;;) {
+      check();
+      const button = read();
+      const value = test(button);
+      if (value) return value;
+      const remaining = end - Date.now();
+      if (remaining <= 0) return null;
+      const root =
+        button?.closest(".stds-box,.module-card-item") || button?.parentElement;
+      const delay = Math.min(remaining, 100);
+      if (!root) {
+        await sleep(delay);
+        continue;
+      }
+      await new Promise((resolve) => {
+        const observer = new MutationObserver(finish);
+        const timer = setTimeout(finish, delay);
+        function finish() {
+          observer.disconnect();
+          clearTimeout(timer);
+          resolve();
+        }
+        observer.observe(root, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ["disabled", "aria-disabled"],
+        });
+      });
+    }
+  }
   function publish(progress) {
     check();
     const job = jobRead();
@@ -208,13 +245,19 @@
   function status(id, value) {
     const row = rows.get(id);
     if (!row) return;
+    if (row.value?.state === value.state && row.value.detail === value.detail)
+      return;
     row.value = value;
     const retryable = value.state === "확인 필요";
     row.badge.textContent = retryable
       ? "재시도"
-      : { "스캔 중": "확인 중", 중단됨: "중단", "갱신 대기": "갱신 중" }[
-          value.state
-        ] || value.state;
+      : {
+          "스캔 중": "확인 중",
+          중단됨: "중단",
+          "갱신 대기": value.detail?.startsWith("방문 중")
+            ? "방문 중"
+            : "갱신 대기",
+        }[value.state] || value.state;
     row.badge.disabled = !retryable || running;
     row.badge.title = retryable ? value.detail : "";
     row.detail.textContent = value.detail;
@@ -403,25 +446,29 @@
     check();
     b.click();
     return (
-      (await waitFor(() => {
-        const info = inspectModal();
-        if (info) {
-          if (info.success) {
-            const close = buttons(info.modal).find((el) =>
-              /^(확인|닫기)$/.test(text(el)),
-            );
-            if (close) {
-              check();
-              close.click();
+      (await waitForButton(
+        read,
+        (current) => {
+          const info = inspectModal();
+          if (info) {
+            if (info.success) {
+              const close = buttons(info.modal).find((el) =>
+                /^(확인|닫기)$/.test(text(el)),
+              );
+              if (close) {
+                check();
+                close.click();
+              }
+              return result("완료됨", info.message.slice(0, 140));
             }
-            return result("완료됨", info.message.slice(0, 140));
+            return result("확인 필요", info.message.slice(0, 180));
           }
-          return result("확인 필요", info.message.slice(0, 180));
-        }
-        return done(read())
-          ? result("완료됨", "클릭 후 사이트의 완료 상태 확인")
-          : null;
-      }, 15000)) ||
+          return done(current)
+            ? result("완료됨", "클릭 후 사이트의 완료 상태 확인")
+            : null;
+        },
+        15000,
+      )) ||
       result(
         "확인 필요",
         "클릭했으나 완료 응답 미확인. 상태 스캔으로 확인하세요.",
@@ -438,12 +485,13 @@
       if (["_self", "_parent", "_top"].includes(String(target).toLowerCase()))
         return false;
       if (!url) return false;
+      let helperKey;
       try {
         const u = new URL(String(url), location.href);
         if (!/^https?:$/.test(u.protocol)) return false;
         const needsLoad =
           u.hostname === "store.onstove.com" && /\/taps\//.test(u.pathname);
-        const helperKey = needsLoad ? prepareGameVisit(u) : null;
+        helperKey = needsLoad ? prepareGameVisit(u) : null;
         // 게임 페이지와 원래 보상 창 사이의 연결을 유지한다.
         if (needsLoad) {
           let nativeTab;
@@ -452,6 +500,7 @@
           } catch (_) {}
           if (
             nativeTab &&
+            !nativeTab.closed &&
             nativeTab !== page &&
             typeof nativeTab.close === "function"
           ) {
@@ -470,6 +519,10 @@
           insert: true,
           setParent: true,
         });
+        if (!managedTab || managedTab.closed) {
+          if (helperKey) GM_deleteValue(helperKey);
+          return false;
+        }
         opened.push({
           tab: managedTab,
           needsLoad,
@@ -481,11 +534,56 @@
         // 대체 탭을 열고 null을 돌려주면 방문 보상 처리를 건너뛴다.
         return { handle: needsLoad ? managedTab : null };
       } catch (_) {
+        if (helperKey) GM_deleteValue(helperKey);
         return false;
       }
     };
+    // 탭스는 이름 있는 빈 창을 먼저 요청한 뒤 location.replace로 주소를 전달한다.
+    // 실제 주소가 전달될 때 이 작업 전용 창 하나만 열어 기존 사용자 창과 분리한다.
+    let openingError = null;
+    const gameWindow = (game, features) => {
+      let handle = null;
+      const location = {
+        href: "about:blank",
+        replace(url) {
+          if (handle || openingError) return;
+          try {
+            check();
+            const u = new URL(url);
+            if (
+              u.origin !== "https://store.onstove.com" ||
+              u.username ||
+              u.password ||
+              !new RegExp("^/(?:ko/)?taps/" + game + "/?$").test(u.pathname) ||
+              u.searchParams.get("entry") !== "flakeshop_mission"
+            )
+              throw new Error("게임 방문 주소 불일치");
+            handle = openLink(u.href, "_blank", features)?.handle;
+            if (!handle || handle.closed) throw new Error("게임 창 열기 실패");
+            location.href = u.href;
+          } catch (error) {
+            openingError = result("확인 필요", error.message);
+            throw error;
+          }
+        },
+      };
+      return {
+        location,
+        get closed() {
+          return !!openingError || !!handle?.closed;
+        },
+      };
+    };
     // 링크 클릭과 빈 창 생성도 추적하며, 이 실행에서 연 창만 닫는다.
     const hook = function (url, target, features) {
+      const game = /^stove-h5-(\d+)$/.exec(target)?.[1];
+      if (
+        game &&
+        (url === "" || url === "about:blank") &&
+        jobRead()?.task === "missions" &&
+        location.hostname === "reward.onstove.com"
+      )
+        return gameWindow(game, features);
       const attempt = openLink(url, target, features);
       if (attempt) return attempt.handle;
       const handle = original.call(page, url, target, features);
@@ -512,6 +610,7 @@
         event.preventDefault();
     };
     const closeOpened = () => {
+      openingError = null;
       let failures = 0;
       for (const { tab, helperKey } of opened.splice(0)) {
         if (helperKey) GM_deleteValue(helperKey);
@@ -529,6 +628,12 @@
     return {
       get count() {
         return opened.length;
+      },
+      get error() {
+        return openingError;
+      },
+      get gameClosed() {
+        return opened.some(({ helperKey, tab }) => helperKey && tab?.closed);
       },
       get waitMs() {
         return opened.some((entry) => entry.helperKey)
@@ -707,10 +812,13 @@
     try {
       check();
       b.click();
-      await waitFor(
-        () =>
-          text(read()) === "받기" ||
-          done(read()) ||
+      const ready = (button) =>
+        done(button) || (text(button) === "받기" && enabled(button));
+      await waitForButton(
+        read,
+        (button) =>
+          tabs.error ||
+          ready(button) ||
           tabs.count ||
           [...document.querySelectorAll(".mission-offerwall-modal")].some(
             visible,
@@ -719,12 +827,24 @@
       );
       // 탭스 게임은 페이지가 로드되어 방문이 반영될 시간을 준다.
       // 받기 전환이 확인되면 바로 닫아 추가 대기를 줄인다.
-      await waitFor(() => {
-        tabs.refreshUnstarted();
-        return text(read()) === "받기" || done(read()) || tabs.dismissed;
-      }, tabs.waitMs);
-      if (tabs.dismissed && text(read()) !== "받기" && !done(read()))
-        await waitFor(() => text(read()) === "받기" || done(read()), 1200);
+      if (tabs.error) return tabs.error;
+      await waitForButton(
+        read,
+        (button) => {
+          if (ready(button) || tabs.dismissed || tabs.gameClosed || tabs.error)
+            return true;
+          tabs.refreshUnstarted();
+          return false;
+        },
+        tabs.waitMs,
+      );
+      if (tabs.error) return tabs.error;
+      if ((tabs.dismissed || tabs.gameClosed) && !ready(read())) {
+        // 사이트가 미션 창으로 돌아온 뒤에만 버튼을 바꾸는 경우가 있다.
+        tabs.closeOpened();
+        if (!session || !document.hidden)
+          await waitForButton(read, ready, 1200);
+      }
       if (!(await closeOfferwall()))
         throw new Error("게임 목록 팝업 닫기 실패");
       if (text(read()) !== "받기" && !done(read()) && tabs.problem)
@@ -756,10 +876,7 @@
       );
     const receive = async () => {
       const value = await claim(read);
-      if (
-        value.state === "완료됨" &&
-        !(await waitFor(() => done(read()), 5000))
-      )
+      if (value.state === "완료됨" && !(await waitForButton(read, done, 5000)))
         return result("확인 필요", "수령 후 완료 표시를 확인하지 못했습니다.");
       return value;
     };
@@ -775,7 +892,7 @@
         const latest = read();
         if (done(latest)) return result("완료됨", "방문 후 완료 상태 확인");
         if (text(latest) === "받기") return await receive();
-        return result("갱신 대기", "방문 완료 · 묶음 처리 후 한 번 새로고침");
+        return result("갱신 대기", "방문 후 일괄 확인 예정");
       }
       GM_setValue(PREFIX + token, { ...jobRead(), visited: true });
       location.reload();
@@ -783,7 +900,15 @@
     }
     if (text(b) === "미션하기" && job.visited) {
       if (task.visitOnly ?? /방문|구경|보러가기|미리보기/.test(task.name)) {
-        await waitFor(() => text(read()) === "받기" || done(read()), 3000);
+        // 같은 목록에서 늦게 반영되는 미션들은 대기 시간을 공유한다.
+        const until = job.visitSession
+          ? (job.visitSession.recheckUntil ??= Date.now() + 3000)
+          : Date.now() + 3000;
+        await waitForButton(
+          read,
+          (btn) => text(btn) === "받기" || done(btn),
+          until - Date.now(),
+        );
         if (done(read())) return result("완료됨", "방문 후 완료 상태 확인");
         if (text(read()) === "받기") return await receive();
         return result(
@@ -1345,11 +1470,14 @@
     }
   }
   async function executeTask(task, scan, mode) {
+    const started = Date.now();
     if (task.draw) {
       const draw = await runDraw({ scan, mode });
       const value = withMilestones(draw, await runMilestones("draw", scan));
       status(task.id, value);
-      log(`${task.name}: ${value.state} — ${value.detail}`);
+      log(
+        `${task.name} · ${elapsed(started)} · ${value.state} — ${value.detail}`,
+      );
       return;
     }
     const id = crypto.randomUUID(),
@@ -1373,7 +1501,7 @@
       mode,
     });
     status(task.id, result("스캔 중", "최신 페이지를 여는 중"));
-    let value, tab;
+    let value, tab, lastCatalog;
     try {
       tab = GM_openInTab(`https://${host}${path}#stoveDaily=${id}`, {
         active: false,
@@ -1385,8 +1513,13 @@
       while (Date.now() < end) {
         check();
         const current = GM_getValue(key, null);
-        if (Array.isArray(current?.catalog))
-          syncMissionCatalog(current.catalog);
+        if (Array.isArray(current?.catalog)) {
+          const signature = JSON.stringify(current.catalog);
+          if (signature !== lastCatalog) {
+            syncMissionCatalog(current.catalog);
+            lastCatalog = signature;
+          }
+        }
         if (current?.items)
           for (const [id, item] of Object.entries(current.items))
             status(id, item);
@@ -1417,7 +1550,9 @@
         if (!failedTasks().some((failed) => failed.mission))
           missionError(value);
       }
-      log(`${task.name}: ${value.state} — ${value.detail}`);
+      log(
+        `${task.name} · ${elapsed(started)} · ${value.state} — ${value.detail}`,
+      );
     } finally {
       const current = GM_getValue(key, null);
       if (current) GM_setValue(key, { ...current, cancelled: true });
@@ -1527,6 +1662,7 @@
     const mode = modeSelect.value;
     for (const b of modeButtons) b.disabled = true;
     const startDate = today();
+    const started = Date.now();
     const heartbeat = setInterval(() => {
       if (GM_getValue(LOCK, null)?.id === leaseId)
         GM_setValue(LOCK, { id: leaseId, time: Date.now() });
@@ -1555,17 +1691,18 @@
       for (const b of modeButtons) b.disabled = false;
       refreshRetryButtons();
       const detected = [...rows.values()].filter(
-        (r) => r.value.state !== "탐지 안 됨",
+        (r) => !["탐지 안 됨", "건너뜀"].includes(r.value.state),
       );
       const count = detected.filter((r) => r.value.state === "완료됨").length;
       summary.textContent =
-        count === detected.length
-          ? "전체 완료됨"
-          : `${scan ? "스캔" : "처리"} 종료 · 완료 ${count}/${detected.length} · 재시도 ${failedTasks().length}`;
+        count === detected.length && detected.length
+          ? `전체 완료됨 · ${elapsed(started)}`
+          : `${scan ? "스캔" : "처리"} 종료 · 완료 ${count}/${detected.length} · 재시도 ${failedTasks().length} · ${elapsed(started)}`;
     }
   }
   async function retryTask(id, execute = executeTask) {
     if (running) return;
+    const started = Date.now();
     const ids = Array.isArray(id) ? id : [id];
     const tasks = failedTasks().filter((task) => ids.includes(task.id));
     if (!tasks.length) return;
@@ -1635,7 +1772,7 @@
       const completed = [...rows.values()].filter(
         (item) => item.value?.state === "완료됨",
       ).length;
-      summary.textContent = `재시도 종료 · 완료 ${completed} · 재시도 필요 ${failedTasks().length}`;
+      summary.textContent = `재시도 종료 · 완료 ${completed} · 재시도 필요 ${failedTasks().length} · ${elapsed(started)}`;
     }
   }
   function stop() {
@@ -1661,7 +1798,7 @@
     panel.style.cssText =
       "position:fixed;left:16px;bottom:16px;box-sizing:border-box;width:350px;max-width:calc(100vw - 32px);max-height:85vh;overflow:auto;padding:12px;background:#20242c;color:white;z-index:999998;border-radius:10px;font:13px/1.5 sans-serif;box-shadow:0 2px 12px #0006";
     const title = document.createElement("strong");
-    title.textContent = "Stove Daily Companion · 1.0.17";
+    title.textContent = "Stove Daily Companion · 1.0.18";
     panel.append(title);
     summary = document.createElement("div");
     summary.textContent =

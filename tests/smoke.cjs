@@ -2092,6 +2092,170 @@ function drawFixture(
     assert.equal(popup.closed, true);
     f.close();
   });
+  function tapsFixture() {
+    const f = fixture(missionHTML(["게임 방문하기"], "미션하기"), {
+      url: "https://reward.onstove.com/ko#stoveDaily=parent",
+    });
+    f.store.set("stove_daily_v2:parent", {
+      task: "missions",
+      owner: "owner",
+      date: f.h.today(),
+      host: "reward.onstove.com",
+      path: "/ko",
+    });
+    f.store.set("stove_daily_v2:lock", { id: "owner", time: f.w.Date.now() });
+    f.w.unsafeWindow = f.w;
+    return f;
+  }
+  for (const native of [true, false])
+    await test(`빈 창 → 주소 지정 → 창 닫힘 후 받기 전환 (${native ? "새 창" : "관리 탭"})`, async () => {
+      const f = tapsFixture(),
+        task = f.h.discoverClickMissions()[0];
+      const button = f.h.missionButton(task.name);
+      let popup,
+        helperKey,
+        claims = 0;
+      const opened = [];
+      const handle = {
+        closed: false,
+        close() {
+          assert(!f.store.has(helperKey));
+          this.closed = true;
+          button.textContent = "받기";
+        },
+      };
+      const launch = (url) => {
+        opened.push(url);
+        const u = new URL(url);
+        helperKey = "stove_daily_v2:visit:" + u.hash.split("=")[1];
+        const request = f.store.get(helperKey);
+        assert.equal(request.phase, "opening");
+        f.store.set(helperKey, { ...request, phase: "dismissed" });
+        return handle;
+      };
+      f.w.open = (url, target) => {
+        assert.equal(target, "_blank");
+        return native ? launch(url) : null;
+      };
+      f.w.GM_openInTab = launch;
+      button.onclick = () => {
+        if (button.textContent === "미션하기") {
+          popup = f.w.open("", "stove-h5-105914", "width=540,height=960");
+          if (!popup || popup.closed || popup.location.href !== "about:blank")
+            return;
+          popup.location.replace(
+            "https://store.onstove.com/taps/105914?entry=flakeshop_mission&parent_origin=https%3A%2F%2Freward.onstove.com",
+          );
+        } else {
+          claims++;
+          button.textContent = "받기 완료";
+        }
+      };
+      const started = f.w.Date.now();
+      const summary = await f.h.runMissionBatch(
+        f.store.get("stove_daily_v2:parent"),
+      );
+      assert.equal(summary.state, "처리 종료");
+      assert.equal(opened.length, 1);
+      const url = new URL(opened[0]);
+      assert.equal(url.pathname, "/ko/taps/105914");
+      assert.equal(url.searchParams.get("parent_origin"), f.w.location.origin);
+      assert.equal(popup.closed, true);
+      assert.equal(claims, 1);
+      assert(f.w.Date.now() - started < 1000);
+      f.close();
+    });
+  await test("다른 게임·외부 주소·미션 외 주소로 빈 창 전환 금지", () => {
+    const f = tapsFixture();
+    let opened = 0;
+    f.w.open = f.w.GM_openInTab = () => {
+      opened++;
+    };
+    const tabs = f.h.trackVisitTabs();
+    for (const link of [
+      "https://store.onstove.com/taps/105883?entry=flakeshop_mission",
+      "https://example.com/taps/105914?entry=flakeshop_mission",
+      "https://store.onstove.com/ko/taps/105914",
+    ]) {
+      const popup = f.w.open("", "stove-h5-105914");
+      assert.throws(() => popup.location.replace(link), /불일치/);
+      assert.equal(tabs.error.state, "확인 필요");
+      tabs.closeOpened();
+    }
+    assert.equal(opened, 0);
+    tabs.dispose();
+    f.close();
+  });
+  await test("빈 창에서 실제 게임을 열지 못하면 즉시 실패 및 작업 표식 정리", () => {
+    const f = tapsFixture();
+    f.w.open = () => null;
+    f.w.GM_openInTab = () => {
+      throw Error("열기 실패");
+    };
+    const tabs = f.h.trackVisitTabs();
+    const popup = f.w.open("", "stove-h5-105883");
+    assert.throws(
+      () =>
+        popup.location.replace(
+          "https://store.onstove.com/ko/taps/105883?entry=flakeshop_mission",
+        ),
+      /열기 실패/,
+    );
+    assert.equal(tabs.count, 0);
+    assert.equal(tabs.error.state, "확인 필요");
+    assert(![...f.store.keys()].some((k) => k.includes("visit:")));
+    tabs.dispose();
+    f.close();
+  });
+  await test("세 방문 미션의 재확인은 총 3초 이내 / 늦게 바뀐 받기는 수령", async () => {
+    const names = [
+      "돌돌디 방문하기",
+      "용사단 키우기 방문하기",
+      "수박 만들기 2048 방문하기",
+    ];
+    const f = fixture(missionHTML(names, "미션하기"));
+    const began = f.w.Date.now(),
+      timer = f.w.setTimeout;
+    const late = f.h.missionButton(names[2]);
+    f.w.setTimeout = (fn, ms) =>
+      timer(() => {
+        if (f.w.Date.now() - began >= 1900 && late.textContent === "미션하기")
+          late.textContent = "받기";
+        fn();
+      }, ms);
+    late.onclick = () => {
+      late.textContent = "받기 완료";
+    };
+    const visitSession = {},
+      states = [];
+    for (const task of f.h.discoverClickMissions())
+      states.push(
+        (await f.h.runMission(task, { visited: true, visitSession })).state,
+      );
+    assert.deepEqual(states, ["확인 필요", "확인 필요", "완료됨"]);
+    assert.equal(f.w.Date.now() - began, 3000);
+    f.close();
+  });
+  await test("배경 탭에서 타이머 실행 전 버튼 변경만으로 수령 확인", async () => {
+    const f = fixture(missionHTML(["게임 방문하기"]));
+    const b = f.h.missionButton("게임 방문하기");
+    const fallback = [];
+    f.w.setTimeout = (fn) => {
+      fallback.push(fn);
+      return fallback.length;
+    };
+    b.onclick = () =>
+      queueMicrotask(() => {
+        b.textContent = "받기 완료";
+      });
+    const value = await Promise.race([
+      f.h.claim(() => b),
+      new Promise((resolve) => setImmediate(() => resolve(null))),
+    ]);
+    assert.equal(value?.state, "완료됨");
+    assert(fallback.length);
+    f.close();
+  });
   await test("공지사항에서 선택 금액 전달 및 활성 새 탭", async () => {
     const f = fixture("", {
       url: "https://lostark.game.onstove.com/News/Notice/List",
