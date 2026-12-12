@@ -2700,6 +2700,100 @@ function drawFixture(
       f.close();
     }
   });
+  function storeFixture(html = "", scan = false) {
+    const f = fixture(
+      '<div class="module-card-item"><span>12.11</span><button disabled>완료</button></div>' +
+        '<button>오늘의 아이템 확인</button><li id="cumulative-1"><button disabled>완료</button></li>' +
+        html,
+      {
+        url: "https://event.onstove.com/ko/dailyshop/STOVEINDIE/202612#stoveDaily=shop",
+        time: Date.UTC(2026, 11, 12, 9),
+      },
+    );
+    const key = "stove_daily_v2:shop";
+    f.store.set(key, {
+      owner: "owner",
+      date: f.h.today(),
+      task: "indie",
+      scan,
+    });
+    const beat = () =>
+      f.store.set("stove_daily_v2:lock", { id: "owner", time: f.w.Date.now() });
+    beat();
+    const timer = f.w.setTimeout;
+    f.w.setTimeout = (fn, ms) =>
+      timer(() => {
+        beat();
+        fn();
+      }, ms);
+    const clicks = [];
+    f.doc.addEventListener("click", (e) => {
+      clicks.push(e.target.textContent);
+      e.target.textContent = "완료";
+    });
+    let reloads = 0;
+    const run = () => f.h.runShop(f.w.GM_getValue(key), () => reloads++);
+    return {
+      ...f,
+      clicks,
+      run,
+      key,
+      get reloads() {
+        return reloads;
+      },
+    };
+  }
+  const storeCard = (label, attr = "") =>
+    `<div class="module-card-item" ${attr}><span>12.12</span><button ${label === "완료" ? "disabled" : ""}>${label}</button></div>`;
+  for (const [label, scan, expected, clicks] of [
+    ["완료", false, "완료됨", 0],
+    ["오늘의 아이템 받기", false, "완료됨", 1],
+    ["오늘의 아이템 받기", true, "수령 가능", 0],
+  ])
+    await test(`스토어 카드 최초 누락 후 복구 / ${label} 스캔=${scan}`, async () => {
+      const f = storeFixture("", scan);
+      const start = f.w.Date.now();
+      assert.equal(await f.run(), null);
+      assert.equal(f.w.Date.now() - start, 5000);
+      assert.equal(f.store.get(f.key).shopCardReloaded, true);
+      assert.equal(f.store.get(f.key).shopRecheck, undefined);
+      f.doc.body.insertAdjacentHTML(
+        "beforeend",
+        storeCard("오늘의 아이템 받기", "hidden") + storeCard(label),
+      );
+      assert.equal((await f.run()).state, expected);
+      assert.deepEqual(f.clicks, clicks ? ["오늘의 아이템 받기"] : []);
+      assert.equal(f.reloads, 1);
+      f.close();
+    });
+  await test("스토어 PC·모바일 카드 모두 완료인 경우 재클릭과 갱신 없음", async () => {
+    const f = storeFixture(storeCard("완료") + storeCard("완료"));
+    assert.equal((await f.run()).state, "완료됨");
+    assert.equal(f.reloads, 0);
+    assert.deepEqual(f.clicks, []);
+    f.close();
+  });
+  for (const [name, html] of [
+    ["오늘 카드 없음", ""],
+    ["상태 충돌", storeCard("완료") + storeCard("오늘의 아이템 받기")],
+    ["수령 버튼 중복", storeCard("오늘의 아이템 받기").repeat(2)],
+  ])
+    await test(`스토어 ${name} / 1회만 갱신하고 수령 보류`, async () => {
+      const f = storeFixture(html);
+      assert.equal(await f.run(), null);
+      assert.equal((await f.run()).state, "확인 필요");
+      assert.equal(f.reloads, 1);
+      assert.deepEqual(f.clicks, []);
+      f.close();
+    });
+  await test("스토어 클릭 후 재확인에서 카드 누락 시 추가 갱신·클릭 금지", async () => {
+    const f = storeFixture();
+    f.store.set(f.key, { ...f.store.get(f.key), shopRecheck: true });
+    assert.equal((await f.run()).state, "확인 필요");
+    assert.equal(f.reloads, 0);
+    assert.deepEqual(f.clicks, []);
+    f.close();
+  });
   await test("오늘 출석 카드만 완료 판정", async () => {
     const f = fixture(
       '<div class="module-card-item"><span>9.4</span><button>오늘의 아이템 받기</button></div><div class="module-card-item"><span>9.5</span><button disabled>완료</button></div><li id="cumulative-1"><button disabled>완료</button></li>',

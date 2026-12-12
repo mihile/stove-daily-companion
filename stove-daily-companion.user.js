@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Stove Daily Companion
 // @namespace    stove-daily-companion
-// @version      1.0.19
+// @version      1.0.20
 // @updateURL    https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @downloadURL  https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @supportURL   https://github.com/mihile/stove-daily-companion/issues
@@ -385,16 +385,25 @@
     }
     return null;
   }
-  function shopButton() {
+  function shopCandidates() {
     const p = dateParts(),
       day = `${Number(p.month)}.${Number(p.day)}`;
-    const candidates = [...document.querySelectorAll(".module-card-item")]
-      .filter(visible)
+    return [...document.querySelectorAll(".module-card-item")]
       .filter((card) =>
         [...card.querySelectorAll("span")].some((el) => text(el) === day),
       )
-      .flatMap((card) => buttons(card));
-    return candidates.length === 1 ? candidates[0] : null;
+      .filter(visible)
+      .flatMap((card) => buttons(card))
+      .filter((b) => done(b) || text(b) === "오늘의아이템받기");
+  }
+  function shopButton() {
+    const candidates = shopCandidates();
+    // 모바일·PC 카드가 동시에 보이더라도 완료 표시가 모두 같으면 읽기만 한다.
+    // 수령 클릭은 오늘의 버튼이 하나로 확정될 때만 허용한다.
+    return candidates.length === 1 ||
+      (candidates.length > 1 && candidates.every(done))
+      ? candidates[0]
+      : null;
   }
   function drawCount() {
     const boxes = [...document.querySelectorAll(".stds-box")]
@@ -1076,9 +1085,26 @@
     return withMilestones(daily, bonus);
   }
   async function runShopDaily(job, reload = () => location.reload()) {
-    const b = await waitFor(shopButton);
-    if (!b)
-      return result("확인 필요", "오늘 날짜 출석 카드를 찾지 못했습니다.");
+    const canRefresh = token && !job.shopCardReloaded && !job.shopRecheck;
+    const b = await waitFor(shopButton, canRefresh ? 5000 : 15000);
+    if (!b) {
+      check();
+      if (canRefresh && !dialogs().length) {
+        // 아직 수령을 눌러보지 않은 상태다. 클릭 후 오류를 확인하는 shopRecheck와 구분한다.
+        GM_setValue(PREFIX + token, { ...jobRead(), shopCardReloaded: true });
+        publish(result("확인 중", "오늘 출석 카드를 다시 불러오는 중"));
+        reload();
+        return null;
+      }
+      return result(
+        "확인 필요",
+        dialogs().length
+          ? "출석 페이지에 안내 창이 열려 있습니다."
+          : shopCandidates().length > 1
+            ? "오늘 출석 버튼이 여러 개라 수령을 보류했습니다."
+            : "오늘 출석 버튼을 찾지 못했습니다. 로그인 상태와 출석 페이지를 확인하세요.",
+      );
+    }
     if (done(b)) return result("완료됨", "오늘 날짜 카드의 완료 확인 · 건너뜀");
     if (job.shopRecheck)
       return result(
@@ -1832,7 +1858,7 @@
     panel.style.cssText =
       "position:fixed;left:16px;bottom:16px;box-sizing:border-box;width:350px;max-width:calc(100vw - 32px);max-height:85vh;overflow:auto;padding:12px;background:#20242c;color:white;z-index:999998;border-radius:10px;font:13px/1.5 sans-serif;box-shadow:0 2px 12px #0006";
     const title = document.createElement("strong");
-    title.textContent = "Stove Daily Companion · 1.0.19";
+    title.textContent = "Stove Daily Companion · 1.0.20";
     panel.append(title);
     summary = document.createElement("div");
     summary.textContent =
