@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Stove Daily Companion
 // @namespace    stove-daily-companion
-// @version      1.0.20
+// @version      1.0.23
 // @updateURL    https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @downloadURL  https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @supportURL   https://github.com/mihile/stove-daily-companion/issues
@@ -501,37 +501,12 @@
         const needsLoad =
           u.hostname === "store.onstove.com" && /\/taps\//.test(u.pathname);
         helperKey = needsLoad ? prepareGameVisit(u) : null;
-        // 게임 페이지와 원래 보상 창 사이의 연결을 유지한다.
-        if (needsLoad) {
-          let nativeTab;
-          try {
-            nativeTab = original.call(page, u.href, target, features);
-          } catch (_) {}
-          if (
-            nativeTab &&
-            !nativeTab.closed &&
-            nativeTab !== page &&
-            typeof nativeTab.close === "function"
-          ) {
-            opened.push({
-              tab: nativeTab,
-              needsLoad,
-              helperKey,
-              url: u.href,
-              openedAt: Date.now(),
-            });
-            return { handle: nativeTab };
-          }
-        }
         const managedTab = GM_openInTab(u.href, {
-          active: needsLoad,
+          active: false,
           insert: true,
           setParent: true,
         });
-        if (!managedTab || managedTab.closed) {
-          if (helperKey) GM_deleteValue(helperKey);
-          return false;
-        }
+        if (!managedTab || managedTab.closed) throw new Error("탭 열기 실패");
         opened.push({
           tab: managedTab,
           needsLoad,
@@ -544,7 +519,8 @@
         return { handle: needsLoad ? managedTab : null };
       } catch (_) {
         if (helperKey) GM_deleteValue(helperKey);
-        return false;
+        openingError = result("확인 필요", "백그라운드 탭 열기 실패");
+        return { handle: null };
       }
     };
     // 탭스는 이름 있는 빈 창을 먼저 요청한 뒤 location.replace로 주소를 전달한다.
@@ -662,7 +638,7 @@
             entry.tab?.close();
           } catch (_) {}
           entry.tab = GM_openInTab(entry.url, {
-            active: true,
+            active: false,
             insert: true,
             setParent: true,
           });
@@ -1669,7 +1645,7 @@
           insert: true,
           setParent: true,
         });
-        summary.textContent = "새 탭에서 일괄 처리를 이어갑니다.";
+        summary.textContent = "뽑기 탭에서 일괄 처리를 이어갑니다.";
         log(
           "선택한 금액과 실행 요청을 새 뽑기 탭으로 전달했습니다. 진행·결과는 새 탭에서 확인하세요.",
         );
@@ -1858,14 +1834,14 @@
     panel.style.cssText =
       "position:fixed;left:16px;bottom:16px;box-sizing:border-box;width:350px;max-width:calc(100vw - 32px);max-height:85vh;overflow:auto;padding:12px;background:#20242c;color:white;z-index:999998;border-radius:10px;font:13px/1.5 sans-serif;box-shadow:0 2px 12px #0006";
     const title = document.createElement("strong");
-    title.textContent = "Stove Daily Companion · 1.0.20";
+    title.textContent = "Stove Daily Companion · 1.0.23";
     panel.append(title);
     summary = document.createElement("div");
     summary.textContent =
       location.hostname === "lostark.game.onstove.com"
         ? location.pathname.startsWith("/Inspection/")
-          ? "로스트아크 점검 중 · 보상은 새 뽑기 탭에서 진행합니다."
-          : "시작하면 새 뽑기 탭에서 일괄 처리를 진행합니다."
+          ? "로스트아크 점검 중 · 보상은 뽑기 탭에서 진행합니다."
+          : "시작하면 뽑기 탭에서 일괄 처리를 진행합니다."
         : "출석·미션 수령과 현재 탭 뽑기를 동시에 진행합니다.";
     summary.style.margin = "6px 0";
     panel.append(summary);

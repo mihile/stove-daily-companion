@@ -855,7 +855,7 @@ function drawFixture(
     assert.equal(f.w.open, original);
     f.close();
   });
-  await test("관리 탭 열기 실패 시 원래 새창으로 열고 해당 창도 정리", () => {
+  await test("관리 탭 열기 실패 시 전경 창을 열지 않음", () => {
     const f = fixture();
     f.w.unsafeWindow = f.w;
     let closed = 0;
@@ -869,8 +869,9 @@ function drawFixture(
     };
     const tracker = f.h.trackVisitTabs();
     f.w.open("https://store.onstove.com/ko/stoveApp", "_blank");
+    assert.ok(tracker.error);
     tracker.dispose();
-    assert.equal(closed, 1);
+    assert.equal(closed, 0);
     f.close();
   });
   await test("현재·부모 탭은 닫기 대상에서 제외 / 기본 target 새창 링크 추적", () => {
@@ -1241,7 +1242,7 @@ function drawFixture(
           url,
           `https://store.onstove.com/ko/taps/${game}?entry=flakeshop_mission`,
         );
-        assert.equal(options.active, true);
+        assert.equal(options.active, false);
         opened = true;
         return {
           close() {
@@ -1422,31 +1423,29 @@ function drawFixture(
     assert(f.w.Date.now() - started < 10500);
     f.close();
   });
-  await test("탭스 방문은 원래 새창과 opener 연결 유지 / 수령 전에 해당 창 정리", async () => {
+  await test("탭스 방문은 백그라운드 탭 사용 / 수령 전에 해당 창 정리", async () => {
     const name = "용사단 키우기 방문하기";
     const f = fixture(missionHTML([name], "미션하기"));
     f.h.init();
     f.w.unsafeWindow = f.w;
     let closed = 0,
       opens = 0;
-    const nativeTab = {
-      opener: f.w,
+    const managedTab = {
+      closed: false,
       close() {
         closed++;
       },
     };
-    const original = (url, target) => {
+    const original = () => { throw Error("전경 창 금지"); };
+    f.w.open = original;
+    f.w.GM_openInTab = (url, options) => {
       opens++;
       assert.equal(
         url,
         "https://store.onstove.com/ko/taps/105914?entry=flakeshop_mission",
       );
-      assert.equal(target, "_blank");
-      return nativeTab;
-    };
-    f.w.open = original;
-    f.w.GM_openInTab = () => {
-      throw Error("열린 게임 창을 별도 관리 탭으로 대체 금지");
+      assert.equal(options.active, false);
+      return managedTab;
     };
     const b = f.h.missionButton(name);
     b.onclick = () => {
@@ -1455,8 +1454,7 @@ function drawFixture(
           "https://store.onstove.com/ko/taps/105914?entry=flakeshop_mission",
           "_blank",
         );
-        assert.equal(opened, nativeTab);
-        assert.equal(opened.opener, f.w);
+        assert.equal(opened, managedTab);
         b.textContent = "받기";
       } else {
         assert.equal(closed, 1);
@@ -2335,7 +2333,7 @@ function drawFixture(
       f.close();
     });
   }
-  await test("공지사항에서 선택 금액 전달 및 활성 새 탭", async () => {
+  await test("공지사항에서 선택 금액 전달 및 뽑기 탭 활성화", async () => {
     const f = fixture("", {
       url: "https://lostark.game.onstove.com/News/Notice/List",
     });
