@@ -11,7 +11,7 @@ const matches = [...code.matchAll(/^\/\/ @match\s+(\S+)/gm)].map((m) => m[1]);
 if (entry < 0) throw new Error("Initialization entry not found");
 code =
   code.slice(0, entry) +
-  "globalThis.h={init,start,stop,today,runPlan,runMissionBatch,month,runDraw,claim,runShop,runMilestones,runMission,trackVisitTabs,prepareGameVisit,gameVisitRequest,gameVisitActive,gameConsentClose,runGameVisit,checkpointMissionVisit,restoreWorkerToken,clearWorkerResume,returnToMissionPage,shopButton,missionButton,drawCount,closeOfferwall,parseFlakes,totals,history,executeTask,status,retryTask,discoverClickMissions,syncMissionCatalog,failedTasks};})();";
+  "globalThis.h={init,start,stop,today,runPlan,runMissionBatch,month,runDraw,claim,runShop,runShopApi,runMissionsApi,runMilestones,runMission,trackVisitTabs,prepareGameVisit,gameVisitRequest,gameVisitActive,gameConsentClose,runGameVisit,checkpointMissionVisit,restoreWorkerToken,clearWorkerResume,returnToMissionPage,shopButton,missionButton,drawCount,closeOfferwall,parseFlakes,totals,history,executeTask,status,retryTask,discoverClickMissions,syncMissionCatalog,failedTasks,withFastAnimations};})();";
 let passed = 0;
 const missionID = (name) => "click:" + encodeURIComponent(name);
 function missionHTML(names, button = "받기") {
@@ -203,7 +203,7 @@ function drawFixture(
     assert.equal(calls.filter((id) => id === missionID(names[3])).length, 2);
     f.close();
   });
-  await test("뽑기·미션·출석 동시 시작 / 모든 작업 완료까지 대기", async () => {
+  await test("뽑기·미션·출석 2종 모두 동시 시작 / 모든 작업 완료까지 대기", async () => {
     const f = fixture(),
       started = [],
       releases = [];
@@ -215,10 +215,8 @@ function drawFixture(
     pending.then(() => {
       finished = true;
     });
-    assert.deepEqual(started, ["riichi", "missions", "draw"]);
+    assert.deepEqual(started, ["riichi", "indie", "missions", "draw"]);
     releases[0]();
-    await new Promise(setImmediate);
-    assert.deepEqual(started, ["riichi", "missions", "draw", "indie"]);
     releases[1]();
     releases[2]();
     await new Promise(setImmediate);
@@ -228,7 +226,7 @@ function drawFixture(
     assert.equal(finished, true);
     f.close();
   });
-  await test("병렬 처리 중 중단하면 후속 출석 시작 금지", async () => {
+  await test("병렬 처리 중 중단하면 중단 오류를 반환", async () => {
     const f = fixture(),
       started = [],
       releases = [];
@@ -239,8 +237,7 @@ function drawFixture(
     f.h.stop();
     releases.forEach((resolve) => resolve());
     await assert.rejects(pending, /중단됨/);
-    assert(started.includes("draw"));
-    assert(!started.includes("indie"));
+    assert.deepEqual(started, ["riichi", "indie", "missions", "draw"]);
     f.close();
   });
   await test("뽑기 실패 시 다른 보상 작업이 끝날 때까지 대기", async () => {
@@ -2895,6 +2892,256 @@ function drawFixture(
       f.doc.querySelector(".mission-offerwall-modal").remove();
     assert(await f.h.closeOfferwall());
     assert(!f.doc.querySelector(".mission-offerwall-modal"));
+    f.close();
+  });
+  await test("공지사항 페이지에서 Ctrl+Alt+Shift+D 단축키로 뽑기 탭 자동 실행", () => {
+    const f = fixture("", {
+      url: "https://lostark.game.onstove.com/News/Notice/List",
+    });
+    const opened = [];
+    f.w.GM_openInTab = (url, opts) => {
+      opened.push({ url, opts });
+      return { closed: false, close() {} };
+    };
+    f.h.init();
+    f.w.dispatchEvent(
+      new f.w.KeyboardEvent("keydown", {
+        code: "KeyD",
+        key: "ㅇ",
+        ctrlKey: true,
+        altKey: true,
+        shiftKey: true,
+        cancelable: true,
+      }),
+    );
+    assert.equal(opened.length, 1);
+    assert.match(
+      opened[0].url,
+      /^https:\/\/reward\.onstove\.com\/ko\/event#stoveLaunch=/,
+    );
+    assert.equal(opened[0].opts.active, true);
+    f.close();
+  });
+  await test("이벤트 페이지에서 유효한 #stoveAutoRun 해시로 자동 실행하고 중복 재실행을 막음", () => {
+    const now = Date.UTC(2026, 8, 5, 10);
+    const store = new Map();
+    const opened = [];
+    const f = fixture("", {
+      url: `https://reward.onstove.com/ko/event#stoveAutoRun=${now - 2000}`,
+      time: now,
+      store,
+    });
+    f.w.GM_openInTab = (url, opts) => {
+      opened.push({ url, opts });
+      return { closed: false, close() {} };
+    };
+    f.h.init();
+    assert.equal(f.w.location.hash, "");
+    assert.equal(store.get("stove_daily_v2:autoRunUsed"), now - 2000);
+    assert(store.get("stove_daily_v2:lock"));
+    f.close();
+
+    // 같은 타임스탬프 재사용은 무시해야 함
+    store.delete("stove_daily_v2:lock");
+    const f2 = fixture("", {
+      url: `https://reward.onstove.com/ko/event#stoveAutoRun=${now - 2000}`,
+      time: now,
+      store,
+    });
+    f2.h.init();
+    assert.equal(store.get("stove_daily_v2:lock"), undefined);
+    f2.close();
+  });
+  await test("withFastAnimations: 애니메이션 타이머만 10ms로 단축하고 폴링/타임아웃은 보존 후 복원", async () => {
+    const f = fixture();
+    const recorded = [];
+    const orig = (cb, ms) => {
+      recorded.push(ms);
+      return 1;
+    };
+    f.w.unsafeWindow = { setTimeout: orig };
+    await f.h.withFastAnimations(async () => {
+      f.w.unsafeWindow.setTimeout(() => {}, 3000);
+      f.w.unsafeWindow.setTimeout(() => {}, 1000);
+      f.w.unsafeWindow.setTimeout(() => {}, 1300);
+      f.w.unsafeWindow.setTimeout(() => {}, 5000);
+      f.w.unsafeWindow.setTimeout(() => {}, 15000);
+      f.w.unsafeWindow.setTimeout(function abortRequest() {}, 1000);
+      assert(f.doc.getElementById("stove-daily-fast-css"));
+    });
+    assert.deepEqual(recorded, [10, 10, 10, 5000, 15000, 1000]);
+    assert.equal(f.w.unsafeWindow.setTimeout, orig);
+    assert.equal(f.doc.getElementById("stove-daily-fast-css"), null);
+    f.close();
+  });
+  await test("runShopApi: 출석 + 누적 보상을 탭 없이 API로 즉시 수령하고 플레이 기록 미반영(90513)도 처리", async () => {
+    const f = fixture();
+    f.doc.cookie = "SUAT=test-token-123";
+    const calls = [];
+    f.w.fetch = async (url, opts) => {
+      calls.push({ url, method: opts.method, auth: opts.headers.Authorization });
+      if (opts.method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              code: 0,
+              value: {
+                daily_attendances: {
+                  rewards: [
+                    {
+                      item_no: 101,
+                      item_type: "FLAKE",
+                      item_name: "500 플레이크",
+                      eligible: true,
+                      is_received: false,
+                    },
+                  ],
+                },
+                accumulated_attendances: {
+                  total_attendance_days: 4,
+                  rewards: [
+                    {
+                      item_no: 201,
+                      item_type: "FLAKE",
+                      item_name: "1,000 플레이크",
+                      rewardable_days: 5,
+                      is_received: false,
+                    },
+                  ],
+                },
+              },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { code: 0, value: { total_attendance_days: 5 } };
+        },
+      };
+    };
+    const r = await f.h.runShopApi({ id: "riichi", game: "RIICHICITY_IND" }, false);
+    assert.equal(r.state, "완료됨");
+    assert.match(r.detail, /즉시 출석.*500 플레이크/);
+    assert.match(r.detail, /누적 보상 1개 수령.*1,000 플레이크/);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].auth, "Bearer test-token-123");
+    assert.match(calls[1].url, /\/attendances\/daily\/flake\?item_no=101/);
+    assert.match(calls[2].url, /\/attendances\/accumulate\/flake\?item_no=201/);
+
+    // 90513(플레이 기록 없음) 응답 시 확인 필요 반환
+    f.w.fetch = async (url, opts) => ({
+      ok: true,
+      status: 200,
+      async json() {
+        if (opts.method === "GET") {
+          return {
+            code: 0,
+            value: {
+              daily_attendances: {
+                rewards: [
+                  { item_no: 101, item_type: "FLAKE", eligible: true, is_received: false },
+                ],
+              },
+              accumulated_attendances: { total_attendance_days: 0, rewards: [] },
+            },
+          };
+        }
+        return { code: 90513, message: "NO_PLAY_HISTORY" };
+      },
+    });
+    const r2 = await f.h.runShopApi({ id: "riichi", game: "RIICHICITY_IND" }, false);
+    assert.equal(r2.state, "확인 필요");
+    assert.match(r2.detail, /플레이 기록/);
+    f.close();
+  });
+  await test("runMissionsApi: 방문·TAPS 미션을 탭 없이 API로 병렬 완료/수령하고 미충족 미션은 구분", async () => {
+    const f = fixture();
+    f.h.init();
+    f.doc.cookie = "SUAT=test-token-456";
+    const participateCalls = [];
+    f.w.fetch = async (url, opts) => {
+      if (url.includes("/page?page_type=MISSION")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              code: 0,
+              value: { component_list: [{ component_no: 441, type: "SINGLE" }] },
+            };
+          },
+        };
+      }
+      if (url.includes("/mission/component?component_no=441")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              code: 0,
+              value: {
+                component_info: { component_no: 441 },
+                missions: [
+                  {
+                    mission_no: 765,
+                    title: "슉슉용병단 방문하기",
+                    status: "INCOMPLETE",
+                    is_visit_mission: true,
+                    reward_amount: 100,
+                  },
+                  {
+                    mission_no: 690,
+                    title: "스토브 메인 방문하기",
+                    status: "INCOMPLETE",
+                    is_visit_mission: true,
+                    reward_amount: 100,
+                  },
+                  {
+                    mission_no: 695,
+                    title: "스토브 앱 로그인하기",
+                    status: "INCOMPLETE",
+                    is_visit_mission: false,
+                    reward_amount: 200,
+                  },
+                ],
+              },
+            };
+          },
+        };
+      }
+      if (url.includes("/mission/participate")) {
+        const body = JSON.parse(opts.body);
+        participateCalls.push(body);
+        // 765: 1회차에 바로 COMPLETE, 690: 1회차 RECEIVABLE -> 2회차 COMPLETE
+        const count = participateCalls.filter(
+          (c) => c.mission_no === body.mission_no,
+        ).length;
+        const st =
+          body.mission_no === 765
+            ? "COMPLETE"
+            : count === 1
+              ? "RECEIVABLE"
+              : "COMPLETE";
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { code: 0, value: { status: st } };
+          },
+        };
+      }
+      throw new Error("unexpected url: " + url);
+    };
+    const res = await f.h.runMissionsApi({ id: "missions", name: "미션 묶음" }, false);
+    assert.equal(res.handled, true);
+    assert.equal(res.fallbackTasks.length, 0);
+    assert.equal(participateCalls.length, 3);
+    assert.equal(f.h.failedTasks().length, 0);
     f.close();
   });
   await test("플레이크 파싱: 쿠폰 금액은 합산하지 않음", () => {

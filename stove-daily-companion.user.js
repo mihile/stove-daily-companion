@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Stove Daily Companion
 // @namespace    stove-daily-companion
-// @version      1.0.23
+// @version      1.0.29
 // @updateURL    https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @downloadURL  https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @supportURL   https://github.com/mihile/stove-daily-companion/issues
@@ -15,6 +15,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        GM_openInTab
 // @grant        unsafeWindow
 // @run-at       document-idle
@@ -68,7 +70,60 @@
   const done = (b) => /^(받기완료|완료|수령완료|참여완료|받음)$/.test(text(b));
   const result = (state, detail = "") => ({ state, detail });
   const elapsed = (start) => ((Date.now() - start) / 1000).toFixed(1) + "초";
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let ownTimeoutDepth = 0;
+  function ownSetTimeout(cb, ms) {
+    ownTimeoutDepth++;
+    try {
+      return setTimeout(cb, ms);
+    } finally {
+      ownTimeoutDepth--;
+    }
+  }
+  const sleep = (ms) => new Promise((resolve) => ownSetTimeout(resolve, ms));
+  const FAST_ANIM_DELAYS = new Set([300, 1000, 1300, 2000, 2500, 3000]);
+  let fastAnimDepth = 0,
+    savedPageSetTimeout = null;
+  async function withFastAnimations(fn) {
+    const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+    if (fastAnimDepth === 0) {
+      if (page && typeof page.setTimeout === "function") {
+        savedPageSetTimeout = page.setTimeout;
+        const raw = savedPageSetTimeout;
+        page.setTimeout = function fastAnimTimeout(cb, delay, ...args) {
+          const ms = Number(delay);
+          if (
+            ownTimeoutDepth === 0 &&
+            FAST_ANIM_DELAYS.has(ms) &&
+            typeof cb === "function" &&
+            !/abort|timeout|poll|retry|reconnect|heartbeat/i.test(String(cb))
+          ) {
+            return raw.call(this, cb, 10, ...args);
+          }
+          return raw.call(this, cb, delay, ...args);
+        };
+      }
+      if (!document.getElementById("stove-daily-fast-css")) {
+        const style = document.createElement("style");
+        style.id = "stove-daily-fast-css";
+        style.textContent =
+          ".stds-dialog-panel,[role='dialog']{animation-duration:1ms !important;transition-duration:1ms !important;}";
+        (document.head || document.documentElement)?.append(style);
+      }
+    }
+    fastAnimDepth++;
+    try {
+      return await fn();
+    } finally {
+      fastAnimDepth--;
+      if (fastAnimDepth === 0) {
+        if (savedPageSetTimeout && page) {
+          page.setTimeout = savedPageSetTimeout;
+          savedPageSetTimeout = null;
+        }
+        document.getElementById("stove-daily-fast-css")?.remove();
+      }
+    }
+  }
   function dateParts() {
     return Object.fromEntries(
       new Intl.DateTimeFormat("en-US", {
@@ -185,13 +240,38 @@
   }
   async function waitFor(fn, ms = 20000, interval = 100) {
     const end = Date.now() + ms;
-    do {
+    for (;;) {
       check();
       const value = fn();
       if (value) return value;
-      await sleep(interval);
-    } while (Date.now() < end);
-    return null;
+      const remaining = end - Date.now();
+      if (remaining <= 0) return null;
+      const delay = Math.min(remaining, interval);
+      const target = document.body || document.documentElement;
+      if (!target || typeof MutationObserver !== "function") {
+        await sleep(delay);
+        continue;
+      }
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          observer.disconnect();
+          clearTimeout(timer);
+          resolve();
+        };
+        const observer = new MutationObserver(finish);
+        const timer = ownSetTimeout(finish, delay);
+        observer.observe(target, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ["disabled", "aria-disabled", "class", "style", "hidden"],
+        });
+      });
+    }
   }
   // 배경 탭에서도 버튼이 바뀌면 타이머를 기다리지 않고 확인한다.
   // 다른 탭에서 온 알림이나 중단 요청은 기존처럼 주기적으로 확인한다.
@@ -625,7 +705,7 @@
           ? 14000
           : opened.some((entry) => entry.needsLoad)
             ? 10000
-            : 750;
+            : 250;
       },
       refreshUnstarted() {
         for (const entry of opened) {
@@ -794,7 +874,28 @@
           navigating = true;
           return;
         }
-        await sleep(150);
+        await new Promise((resolve) => {
+          const target = document.body || document.documentElement;
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            observer?.disconnect();
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = ownSetTimeout(finish, 150);
+          let observer = null;
+          if (target && typeof MutationObserver === "function") {
+            observer = new MutationObserver(finish);
+            observer.observe(target, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ["disabled", "aria-disabled", "style", "class", "hidden"],
+            });
+          }
+        });
       }
     } finally {
       if (!navigating) {
@@ -1013,7 +1114,7 @@
       }, 15000);
       // 완료 버튼보다 수령 안내 애니메이션이 늦게 나타나는 경우도 기다린다.
       if (response?.success && !response.modal)
-        response = (await waitFor(inspectModal, 750)) || response;
+        response = (await waitFor(inspectModal, 200, 40)) || response;
       if (!response?.success)
         return result(
           "확인 필요",
@@ -1142,63 +1243,65 @@
     };
     save();
     const visitSession = {};
-    try {
-      for (const task of missions) {
-        check();
-        if (items[task.id] && items[task.id].state !== "갱신 대기") continue;
-        items[task.id] = result("스캔 중", "미션 탭에서 순서대로 확인");
-        save();
-        const value = await perform(task, {
-          ...job,
-          bundle: true,
-          catalogReady: true,
-          visited: !!visited[task.id],
-          visitSession,
-        });
-        if (!value) return null;
-        if (value.state === "갱신 대기") {
-          visited[task.id] = true;
-          if (job.refreshed) {
-            value.state = "확인 필요";
-            value.detail =
-              value.visitIssue ||
-              "방문 반영을 확인하지 못했습니다. 다시 시도하세요.";
+    return await withFastAnimations(async () => {
+      try {
+        for (const task of missions) {
+          check();
+          if (items[task.id] && items[task.id].state !== "갱신 대기") continue;
+          items[task.id] = result("스캔 중", "미션 탭에서 순서대로 확인");
+          save();
+          const value = await perform(task, {
+            ...job,
+            bundle: true,
+            catalogReady: true,
+            visited: !!visited[task.id],
+            visitSession,
+          });
+          if (!value) return null;
+          if (value.state === "갱신 대기") {
+            visited[task.id] = true;
+            if (job.refreshed) {
+              value.state = "확인 필요";
+              value.detail =
+                value.visitIssue ||
+                "방문 반영을 확인하지 못했습니다. 다시 시도하세요.";
+            }
+          }
+          items[task.id] = value;
+          save();
+          if (dialogs().length) {
+            for (const remaining of missions)
+              if (
+                !items[remaining.id] ||
+                items[remaining.id].state === "갱신 대기"
+              )
+                items[remaining.id] = result(
+                  "확인 필요",
+                  "안내 팝업을 확인한 뒤 다시 실행하세요.",
+                );
+            save();
+            break;
           }
         }
-        items[task.id] = value;
-        save();
-        if (dialogs().length) {
-          for (const remaining of missions)
-            if (
-              !items[remaining.id] ||
-              items[remaining.id].state === "갱신 대기"
-            )
-              items[remaining.id] = result(
-                "확인 필요",
-                "안내 팝업을 확인한 뒤 다시 실행하세요.",
-              );
-          save();
-          break;
-        }
+      } finally {
+        visitSession.tabs?.dispose();
       }
-    } finally {
-      visitSession.tabs?.dispose();
-    }
-    if (
-      !job.refreshed &&
-      Object.values(items).some((v) => v.state === "갱신 대기")
-    ) {
-      save();
-      GM_setValue(PREFIX + token, { ...jobRead(), refreshed: true });
-      reload();
-      return null;
-    }
-    return result(
-      Object.values(items).some((v) => v.state === "확인 필요")
-        ? "확인 필요"
-        : "처리 종료",
-      `일일 미션 ${catalog?.length || 0}개 · 대상 ${missions.length}개 확인 종료`,
-    );
+      if (
+        !job.refreshed &&
+        Object.values(items).some((v) => v.state === "갱신 대기")
+      ) {
+        save();
+        GM_setValue(PREFIX + token, { ...jobRead(), refreshed: true });
+        reload();
+        return null;
+      }
+      return result(
+        Object.values(items).some((v) => v.state === "확인 필요")
+          ? "확인 필요"
+          : "처리 종료",
+        `일일 미션 ${catalog?.length || 0}개 · 대상 ${missions.length}개 확인 종료`,
+      );
+    });
   }
   async function runDraw(job) {
     let count = await waitFor(drawCount);
@@ -1222,132 +1325,142 @@
       records: [],
     };
     saveRun();
-    for (let n = initial; n < 30; n++) {
-      if (today() !== currentRun.date)
-        return result("확인 필요", "날짜가 바뀌어 뽑기를 중단했습니다.");
-      check();
-      count = drawCount();
-      if (!count) return result("확인 필요", "뽑기 횟수 표시가 사라졌습니다.");
-      if (count.used === 30) return result("완료됨", "오늘 30/30회");
-      const previous = count.used;
-      publish(result("뽑는 중", `${job.mode} 플레이크 · ${previous}/30회`));
-      // 같은 금액의 '한번 더' 버튼을 우선 사용하여 결과 팝업을 유지한다.
-      const old = rewardView();
-      const moreLabel = mainLabel + "한번더!";
-      const hasMore =
-        old && buttons(old.panel).some((b) => norm(b) === moreLabel);
-      if (old && !hasMore) {
-        const close = buttons(old.panel).find((b) => text(b) === "닫기");
-        if (!close)
+    return await withFastAnimations(async () => {
+      for (let n = initial; n < 30; n++) {
+        if (today() !== currentRun.date)
+          return result("확인 필요", "날짜가 바뀌어 뽑기를 중단했습니다.");
+        check();
+        count = drawCount();
+        if (!count)
+          return result("확인 필요", "뽑기 횟수 표시가 사라졌습니다.");
+        if (count.used === 30) return result("완료됨", "오늘 30/30회");
+        const previous = count.used;
+        publish(result("뽑는 중", `${job.mode} 플레이크 · ${previous}/30회`));
+        // 같은 금액의 '한번 더' 버튼을 우선 사용하여 결과 팝업을 유지한다.
+        const old = rewardView();
+        const moreLabel = mainLabel + "한번더!";
+        const hasMore =
+          old && buttons(old.panel).some((b) => norm(b) === moreLabel);
+        if (old && !hasMore) {
+          const close = buttons(old.panel).find((b) => text(b) === "닫기");
+          if (!close)
+            return result(
+              "확인 필요",
+              "이전 뽑기 결과의 닫기 버튼을 찾지 못했습니다.",
+            );
+          check();
+          close.click();
+          if (!(await waitFor(() => !rewardView(), 5000, 30)))
+            return result("확인 필요", "이전 결과 창이 닫히지 않았습니다.");
+        }
+        const ready = await waitFor(
+          () => {
+            const popup = rewardView();
+            if (popup) {
+              const more = buttons(popup.panel).filter(
+                (b) => norm(b) === moreLabel && enabled(b),
+              );
+              return more.length === 1 ? more[0] : null;
+            }
+            if (dialogs().length) return null;
+            const main = buttons().filter(
+              (b) => norm(b) === mainLabel && enabled(b),
+            );
+            return main.length === 1 ? main[0] : null;
+          },
+          15000,
+          25,
+        );
+        if (!ready)
+          return result("확인 필요", "뽑기 버튼 비활성/팝업 확인 필요");
+        check();
+        const entry = {
+          index: previous + 1,
+          time: new Date().toISOString(),
+          cost: null,
+          reward: null,
+          flakes: null,
+          state: "요청 중",
+        };
+        currentRun.records.push(entry);
+        saveRun(false);
+        ready.click();
+        // 클릭 횟수가 아닌 서버에서 반영한 오늘 횟수 증가를 확인한 뒤에만 다음 클릭.
+        const advanced = await waitFor(
+          () => {
+            const next = drawCount();
+            return next && next.used > previous ? next : null;
+          },
+          20000,
+          25,
+        );
+        if (!advanced) {
+          entry.state = "횟수 미확인";
+          saveRun();
           return result(
             "확인 필요",
-            "이전 뽑기 결과의 닫기 버튼을 찾지 못했습니다.",
+            `클릭 후 횟수 증가 미확인 (${previous}/30). 추가 클릭 중지`,
           );
-        check();
-        close.click();
-        if (!(await waitFor(() => !rewardView(), 5000)))
-          return result("확인 필요", "이전 결과 창이 닫히지 않았습니다.");
-      }
-      const ready = await waitFor(() => {
-        const popup = rewardView();
-        if (popup) {
-          const more = buttons(popup.panel).filter(
-            (b) => norm(b) === moreLabel && enabled(b),
+        }
+        if (advanced.used !== previous + 1) {
+          entry.state = "동시 참여 감지";
+          saveRun();
+          return result(
+            "확인 필요",
+            "다른 곳에서 뽑기가 진행된 것으로 보입니다. 기록 혼선을 막기 위해 중단합니다.",
           );
-          return more.length === 1 ? more[0] : null;
         }
-        if (dialogs().length) return null;
-        const main = buttons().filter(
-          (b) => norm(b) === mainLabel && enabled(b),
-        );
-        return main.length === 1 ? main[0] : null;
-      }, 15000);
-      if (!ready) return result("확인 필요", "뽑기 버튼 비활성/팝업 확인 필요");
-      check();
-      const entry = {
-        index: previous + 1,
-        time: new Date().toISOString(),
-        cost: null,
-        reward: null,
-        flakes: null,
-        state: "요청 중",
-      };
-      currentRun.records.push(entry);
-      saveRun();
-      ready.click();
-      // 클릭 횟수가 아닌 서버에서 반영한 오늘 횟수 증가를 확인한 뒤에만 다음 클릭.
-      const advanced = await waitFor(() => {
-        const next = drawCount();
-        return next && next.used > previous ? next : null;
-      }, 20000);
-      if (!advanced) {
-        entry.state = "횟수 미확인";
-        saveRun();
-        return result(
-          "확인 필요",
-          `클릭 후 횟수 증가 미확인 (${previous}/30). 추가 클릭 중지`,
-        );
-      }
-      if (advanced.used !== previous + 1) {
-        entry.state = "동시 참여 감지";
-        saveRun();
-        return result(
-          "확인 필요",
-          "다른 곳에서 뽑기가 진행된 것으로 보입니다. 기록 혼선을 막기 위해 중단합니다.",
-        );
-      }
-      entry.cost = Number(job.mode);
-      entry.state = "결과 확인 중";
-      saveRun();
-      // 회차 증가 직후 UI 렌더링이 안정될 때까지 두 번 같은 결과를 읽는다.
-      // 결과 문자열이 이전 회차와 같아도 새 회차의 정상 당첨으로 기록한다.
-      let candidate = null;
-      let stableSince = 0;
-      const readSettledReward = () => {
-        const view = rewardView();
-        if (!view) {
-          candidate = null;
-          stableSince = 0;
-          return null;
+        entry.cost = Number(job.mode);
+        entry.state = "결과 확인 중";
+        saveRun(false);
+        // 회차 증가 직후 UI 렌더링이 안정될 때까지 짧게 확인한다.
+        // 결과 문자열이 이전 회차와 같아도 새 회차의 정상 당첨으로 기록한다.
+        let candidate = null;
+        let stableSince = 0;
+        const readSettledReward = () => {
+          const view = rewardView();
+          if (!view) {
+            candidate = null;
+            stableSince = 0;
+            return null;
+          }
+          if (
+            !candidate ||
+            candidate.panel !== view.panel ||
+            candidate.label !== view.label
+          ) {
+            candidate = view;
+            stableSince = Date.now();
+            return null;
+          }
+          return Date.now() - stableSince >= 40 ? view : null;
+        };
+        const settledDrawResult = await waitFor(readSettledReward, 15000, 20);
+        if (!settledDrawResult) {
+          entry.state = "보상 미확인";
+          saveRun();
+          return result(
+            "확인 필요",
+            "횟수와 사용량은 확인했으나 당첨 결과를 읽지 못해 중단했습니다.",
+          );
         }
-        if (
-          !candidate ||
-          candidate.panel !== view.panel ||
-          candidate.label !== view.label
-        ) {
-          candidate = view;
-          stableSince = Date.now();
-          return null;
-        }
-        return Date.now() - stableSince >= 250 ? view : null;
-      };
-      const settledDrawResult = await waitFor(readSettledReward, 15000, 50);
-      if (!settledDrawResult) {
-        entry.state = "보상 미확인";
+        entry.reward = settledDrawResult.label;
+        entry.flakes = parseFlakes(settledDrawResult.label);
+        entry.state = "확인됨";
         saveRun();
-        return result(
-          "확인 필요",
-          "횟수와 사용량은 확인했으나 당첨 결과를 읽지 못해 중단했습니다.",
+        log(
+          `${previous + 1}/30회 · 사용 ${job.mode} · 당첨 ${settledDrawResult.label}`,
         );
+        count = advanced;
       }
-      entry.reward = settledDrawResult.label;
-      entry.flakes = parseFlakes(settledDrawResult.label);
-      entry.state = "확인됨";
-      saveRun();
-      log(
-        `${previous + 1}/30회 · 사용 ${job.mode} · 당첨 ${settledDrawResult.label}`,
-      );
-      count = advanced;
-      // 결과 기록을 마쳤으면 다음 회차로 이동.
-      // 다음 반복에서도 활성 버튼과 서버 회차 증가를 확인한다.
-    }
-    count = drawCount();
-    if (count?.used === 30)
-      return result(
-        "완료됨",
-        `오늘 30/30회 · 이번 실행 ${30 - initial}회 (${job.mode} 플레이크)`,
-      );
-    return result("확인 필요", "최종 30/30회 확인 실패");
+      count = drawCount();
+      if (count?.used === 30)
+        return result(
+          "완료됨",
+          `오늘 30/30회 · 이번 실행 ${30 - initial}회 (${job.mode} 플레이크)`,
+        );
+      return result("확인 필요", "최종 30/30회 확인 실패");
+    });
   }
   function rewardView() {
     for (const panel of dialogs()) {
@@ -1372,14 +1485,14 @@
     const value = GM_getValue(HISTORY, []);
     return Array.isArray(value) ? value : [];
   }
-  function saveRun() {
+  function saveRun(render = true) {
     if (!currentRun) return;
     const all = history(),
       index = all.findIndex((run) => run.id === currentRun.id);
     if (index < 0) all.push(currentRun);
     else all[index] = currentRun;
     GM_setValue(HISTORY, all.slice(-100));
-    renderHistory();
+    if (render) renderHistory();
   }
   function totals(run) {
     const records = run?.records || [];
@@ -1505,6 +1618,345 @@
         });
     }
   }
+  function readCookie(name) {
+    try {
+      const m = document.cookie.match(
+        new RegExp("(?:^|;\\s*)" + name + "=([^;]*)"),
+      );
+      return m ? decodeURIComponent(m[1]) : "";
+    } catch (_) {
+      return "";
+    }
+  }
+  async function dailyShopApi(path, method = "GET", body = null) {
+    const suat = readCookie("SUAT");
+    if (!suat || typeof fetch !== "function") return null;
+    const headers = {
+      Authorization: "Bearer " + suat,
+      "X-Lang": "ko",
+      "X-Nation": "KR",
+      "X-Timezone": "Asia/Seoul",
+      "X-Utc-Offset": "540",
+      "Caller-Id": "event-hub",
+    };
+    if (body) headers["Content-Type"] = "application/json";
+    try {
+      const res = await fetch("https://api.onstove.com/dailyshop/v1.0" + path, {
+        method,
+        credentials: "include",
+        headers,
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      const json = await res.json().catch(() => null);
+      return { ok: res.ok, status: res.status, json };
+    } catch (_) {
+      return null;
+    }
+  }
+  async function runShopApi(task, scan = false) {
+    check();
+    const info = await dailyShopApi(`/${month()}/services/${task.game}`);
+    if (!info?.ok || info.json?.code !== 0 || !info.json?.value) return null;
+    const v = info.json.value;
+    const rewards = v.daily_attendances?.rewards;
+    if (!Array.isArray(rewards) || !rewards.length) {
+      if (v.event_ended) return result("완료됨", "이벤트 종료 · 건너뜀");
+      return null;
+    }
+    const p = dateParts();
+    const iso = `${p.year}-${p.month}-${p.day}`,
+      dot = `${p.year}.${p.month}.${p.day}`,
+      shortDot = `${Number(p.month)}.${Number(p.day)}`;
+    const todayReward =
+      rewards.find((r) => r.eligible === true) ||
+      rewards.find((r) => {
+        const d = String(r.attendance_date || "").trim();
+        return d.includes(iso) || d.includes(dot) || d === shortDot;
+      });
+    if (!todayReward) {
+      if (v.event_ended) return result("완료됨", "이벤트 종료 · 건너뜀");
+      return null;
+    }
+    let totalDays = Number(
+      v.accumulated_attendances?.total_attendance_days || 0,
+    );
+    let daily;
+    if (todayReward.is_received) {
+      daily = result("완료됨", "오늘 출석 완료 확인 · 건너뜀");
+    } else if (scan) {
+      daily = result(
+        "수령 가능",
+        "오늘 출석: " + (todayReward.item_name || "수령 가능"),
+      );
+    } else {
+      const itemType = String(todayReward.item_type || "").toUpperCase();
+      if (!itemType || itemType === "ITEMBOX" || todayReward.has_game_character)
+        return null;
+      const rt = itemType.toLowerCase();
+      check();
+      const claimed = await dailyShopApi(
+        `/attendances/daily/${encodeURIComponent(rt)}?item_no=${encodeURIComponent(todayReward.item_no)}&reward_type=${encodeURIComponent(rt)}`,
+        "POST",
+        { item_no: todayReward.item_no, reward_type: rt },
+      );
+      if (!claimed?.json) return null;
+      const code = Number(claimed.json.code);
+      if (code === 0) {
+        daily = result(
+          "완료됨",
+          "즉시 출석 · " + (todayReward.item_name || "지급됨"),
+        );
+        if (claimed.json.value?.total_attendance_days != null)
+          totalDays = Number(claimed.json.value.total_attendance_days);
+        else totalDays++;
+      } else if (code === 90514) {
+        daily = result("완료됨", "이미 출석 완료");
+      } else if (code === 90513) {
+        daily = result(
+          "확인 필요",
+          "오늘 게임 플레이 기록이 없습니다. 게임 실행 후 다시 시도하세요.",
+        );
+      } else {
+        return null;
+      }
+    }
+    const accRewards = v.accumulated_attendances?.rewards || [];
+    let received = 0,
+      available = 0;
+    const names = [];
+    const safeAccTypes = new Set([
+      "FLAKE",
+      "COUPON",
+      "POINT",
+      "BOX",
+      "INDIE_SALE_COUPON",
+      "INDIE_GAME_COUPON",
+    ]);
+    for (const m of accRewards) {
+      check();
+      if (m.is_received || m.sold_out) continue;
+      const need = Number(m.rewardable_days || 0);
+      const eligible = need > 0 ? totalDays >= need : !!m.eligible;
+      if (!eligible) continue;
+      available++;
+      if (scan) continue;
+      const mType = String(m.item_type || "").toUpperCase();
+      if (!safeAccTypes.has(mType) || m.has_game_character || m.product_no)
+        return null;
+      const mrt = mType.toLowerCase();
+      const accRes = await dailyShopApi(
+        `/attendances/accumulate/${encodeURIComponent(mrt)}?item_no=${encodeURIComponent(m.item_no)}`,
+        "POST",
+        { item_no: m.item_no },
+      );
+      if (!accRes?.json) return null;
+      const accCode = Number(accRes.json.code);
+      if (accCode === 0 || accCode === 90514) {
+        received++;
+        names.push(m.item_name || `${need}일 누적`);
+      } else {
+        return null;
+      }
+    }
+    const bonus = result(
+      scan && available ? "수령 가능" : "완료됨",
+      scan && available
+        ? `누적 보상 ${available}개 수령 가능`
+        : received
+          ? `누적 보상 ${received}개 수령 · ${names.join(" / ")}`
+          : "받을 누적 보상 없음",
+    );
+    return withMilestones(daily, bonus);
+  }
+  async function flakeShopApi(path, method = "GET", body = null) {
+    const suat = readCookie("SUAT");
+    if (!suat || typeof fetch !== "function") return null;
+    let uuid = "";
+    try {
+      uuid = localStorage.getItem("sgs_da_uuid") || readCookie("sgs_da_uuid");
+    } catch (_) {}
+    const headers = {
+      Authorization: "Bearer " + suat,
+      "X-Lang": "ko",
+      "X-Nation": "KR",
+      "X-Timezone": "Asia/Seoul",
+      "X-Utc-Offset": "540",
+      "caller-id": "flake-fe",
+      ...(uuid ? { "caller-detail": uuid } : {}),
+    };
+    if (body) headers["Content-Type"] = "application/json";
+    try {
+      const res = await fetch("https://api.onstove.com/flake-shop/v1" + path, {
+        method,
+        credentials: "include",
+        headers,
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      const json = await res.json().catch(() => null);
+      return { ok: res.ok, status: res.status, json };
+    } catch (_) {
+      return null;
+    }
+  }
+  async function runMissionsApi(task, scan = false) {
+    check();
+    const page = await flakeShopApi("/page?page_type=MISSION");
+    if (!page?.ok || page.json?.code !== 0 || !page.json?.value) return null;
+    const singleComps = (page.json.value.component_list || []).filter(
+      (c) => String(c.type || "").toUpperCase() === "SINGLE",
+    );
+    if (!singleComps.length) return null;
+    const compResults = await Promise.all(
+      singleComps.map((c) =>
+        flakeShopApi(
+          `/mission/component?component_no=${encodeURIComponent(c.component_no)}`,
+        ),
+      ),
+    );
+    const allMissions = [];
+    for (let i = 0; i < compResults.length; i++) {
+      const cr = compResults[i];
+      if (!cr?.ok || cr.json?.code !== 0 || !cr.json?.value) return null;
+      const compNo =
+        cr.json.value.component_info?.component_no ??
+        singleComps[i].component_no;
+      for (const m of cr.json.value.missions || []) {
+        if (!m?.title) continue;
+        allMissions.push({ ...m, component_no: compNo });
+      }
+    }
+    const catalog = [];
+    for (const m of allMissions) {
+      const name = String(m.title).trim();
+      if (!name || catalog.some((t) => t.name === name)) continue;
+      catalog.push({
+        id: "click:" + encodeURIComponent(name),
+        name,
+        mission: true,
+        visitOnly:
+          !!m.is_visit_mission || /방문|구경|보러가기|미리보기/.test(name),
+        dynamic: true,
+        clickReward: true,
+      });
+    }
+    if (!task.mission) syncMissionCatalog(catalog);
+    const targetIds = task.mission
+      ? new Set([task.id])
+      : task.selectedTasks
+        ? new Set(task.selectedTasks.map((t) => t.id))
+        : null;
+    const targets = allMissions.filter((m) => {
+      const id = "click:" + encodeURIComponent(String(m.title).trim());
+      return !targetIds || targetIds.has(id);
+    });
+    if (task.mission && !targets.length) {
+      status(task.id, result("탐지 안 됨", "현재 페이지에 이 미션이 없습니다."));
+      return { handled: true, fallbackTasks: [] };
+    }
+    const fallbackTasks = [];
+    // 플레이크 잔액 갱신은 계정 단위 락이 걸리므로 미션 API를 순차(1건씩) 호출해 동시 충돌(6011)을 막는다.
+    const postParticipate = async (missionNo, componentNo) => {
+      let res = await flakeShopApi("/mission/participate", "POST", {
+        mission_no: missionNo,
+        component_no: componentNo,
+      });
+      if (Number(res?.json?.code) === 6011) {
+        await sleep(200);
+        res = await flakeShopApi("/mission/participate", "POST", {
+          mission_no: missionNo,
+          component_no: componentNo,
+        });
+      }
+      return res;
+    };
+    for (const m of targets) {
+      check();
+      const name = String(m.title).trim();
+      const id = "click:" + encodeURIComponent(name);
+      const st = String(m.status || "").toUpperCase();
+      if (st === "COMPLETE" || st === "COMPLETED") {
+        status(id, result("완료됨", "수령 완료 확인 · 건너뜀"));
+        continue;
+      }
+      if (scan) {
+        status(
+          id,
+          result(
+            st === "RECEIVABLE" ? "수령 가능" : "미완료",
+            "사이트 상태: " + (st === "RECEIVABLE" ? "받기" : "미션하기"),
+          ),
+        );
+        continue;
+      }
+      if (st !== "RECEIVABLE" && !m.is_visit_mission) {
+        status(
+          id,
+          result("조건 미충족", "앱 로그인·미니게임·응모 등 직접 참여 필요"),
+        );
+        continue;
+      }
+      status(id, result("스캔 중", "API 즉시 처리 중"));
+      const p1 = await postParticipate(m.mission_no, m.component_no);
+      if (!p1?.json) {
+        fallbackTasks.push(
+          catalog.find((t) => t.id === id) || { id, name, mission: true },
+        );
+        continue;
+      }
+      const c1 = Number(p1.json.code);
+      if (c1 === 6015) {
+        status(id, result("완료됨", "이미 수령 완료"));
+        continue;
+      }
+      if (c1 === 6017 || c1 === 6018) {
+        status(
+          id,
+          result("조건 미충족", c1 === 6017 ? "선착순 마감" : "기간 종료"),
+        );
+        continue;
+      }
+      if (c1 === 6020) {
+        if (m.is_visit_mission) {
+          fallbackTasks.push(
+            catalog.find((t) => t.id === id) || { id, name, mission: true },
+          );
+        } else {
+          status(id, result("조건 미충족", "미션 조건 미충족"));
+        }
+        continue;
+      }
+      if (c1 !== 0) {
+        fallbackTasks.push(
+          catalog.find((t) => t.id === id) || { id, name, mission: true },
+        );
+        continue;
+      }
+      const st1 = String(p1.json.value?.status || "").toUpperCase();
+      const rewardLabel = m.reward_amount
+        ? `${Number(m.reward_amount).toLocaleString()} 플레이크`
+        : "지급됨";
+      if (st1 === "COMPLETE" || st1 === "COMPLETED") {
+        status(id, result("완료됨", "즉시 완료 · " + rewardLabel));
+        continue;
+      }
+      if (st1 === "RECEIVABLE") {
+        const p2 = await postParticipate(m.mission_no, m.component_no);
+        const c2 = Number(p2?.json?.code);
+        const st2 = String(p2?.json?.value?.status || "").toUpperCase();
+        if (
+          c2 === 6015 ||
+          (c2 === 0 && (st2 === "COMPLETE" || st2 === "COMPLETED"))
+        ) {
+          status(id, result("완료됨", "방문·수령 즉시 완료 · " + rewardLabel));
+          continue;
+        }
+      }
+      fallbackTasks.push(
+        catalog.find((t) => t.id === id) || { id, name, mission: true },
+      );
+    }
+    return { handled: true, fallbackTasks };
+  }
   async function executeTask(task, scan, mode) {
     const started = Date.now();
     if (task.draw) {
@@ -1515,6 +1967,29 @@
         `${task.name} · ${elapsed(started)} · ${value.state} — ${value.detail}`,
       );
       return;
+    }
+    if (task.game) {
+      status(task.id, result("스캔 중", "출석 API 즉시 확인 중"));
+      const fast = await runShopApi(task, scan);
+      if (fast) {
+        status(task.id, fast);
+        log(
+          `${task.name} · ${elapsed(started)} · ${fast.state} — ${fast.detail}`,
+        );
+        return;
+      }
+    }
+    if (task.id === "missions" || task.mission) {
+      const fastMissions = await runMissionsApi(task, scan);
+      if (fastMissions?.handled) {
+        if (!fastMissions.fallbackTasks.length) {
+          log(`${task.name} · ${elapsed(started)} · API 즉시 처리 완료`);
+          return;
+        }
+        task = task.mission
+          ? task
+          : { ...task, selectedTasks: fastMissions.fallbackTasks };
+      }
     }
     const id = crypto.randomUUID(),
       key = PREFIX + id,
@@ -1537,7 +2012,23 @@
       mode,
     });
     status(task.id, result("스캔 중", "최신 페이지를 여는 중"));
-    let value, tab, lastCatalog;
+    let value,
+      tab,
+      lastCatalog,
+      listenerId = null,
+      wakeResolve = null;
+    const wake = () => {
+      if (wakeResolve) {
+        const resolve = wakeResolve;
+        wakeResolve = null;
+        resolve();
+      }
+    };
+    if (typeof GM_addValueChangeListener === "function") {
+      try {
+        listenerId = GM_addValueChangeListener(key, wake);
+      } catch (_) {}
+    }
     try {
       tab = GM_openInTab(`https://${host}${path}#stoveDaily=${id}`, {
         active: false,
@@ -1568,7 +2059,16 @@
           value = result("확인 필요", "작업 탭이 닫혔습니다.");
           break;
         }
-        await sleep(300);
+        await new Promise((resolve) => {
+          wakeResolve = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = ownSetTimeout(() => {
+            wakeResolve = null;
+            resolve();
+          }, 150);
+        });
       }
       value =
         value ||
@@ -1590,6 +2090,14 @@
         `${task.name} · ${elapsed(started)} · ${value.state} — ${value.detail}`,
       );
     } finally {
+      if (
+        listenerId !== null &&
+        typeof GM_removeValueChangeListener === "function"
+      ) {
+        try {
+          GM_removeValueChangeListener(listenerId);
+        } catch (_) {}
+      }
       const current = GM_getValue(key, null);
       if (current) GM_setValue(key, { ...current, cancelled: true });
       for (const visitKey of current?.visitKeys || []) GM_deleteValue(visitKey);
@@ -1605,14 +2113,8 @@
     if (today() !== date)
       throw new Error("날짜가 바뀌었습니다. 다시 실행하세요.");
     const shopTasks = TASKS.filter((task) => task.game);
-    const shops = (async () => {
-      for (const task of shopTasks) {
-        check();
-        await execute(task, scan, mode);
-      }
-    })();
     const results = await Promise.allSettled([
-      shops,
+      ...shopTasks.map((task) => execute(task, scan, mode)),
       execute({ id: "missions", name: "미션 묶음" }, scan, mode),
       execute(
         TASKS.find((task) => task.draw),
@@ -1686,7 +2188,7 @@
     running = true;
     leaseId = crypto.randomUUID();
     GM_setValue(LOCK, { id: leaseId, time: Date.now() });
-    await sleep(300);
+    await sleep(80);
     if (GM_getValue(LOCK, null)?.id !== leaseId) {
       running = false;
       log("다른 창에서 실행을 시작했습니다.");
@@ -1758,7 +2260,7 @@
     stopped = false;
     leaseId = crypto.randomUUID();
     GM_setValue(LOCK, { id: leaseId, time: Date.now() });
-    await sleep(300);
+    await sleep(80);
     if (GM_getValue(LOCK, null)?.id !== leaseId) {
       running = false;
       refreshRetryButtons();
@@ -1834,7 +2336,7 @@
     panel.style.cssText =
       "position:fixed;left:16px;bottom:16px;box-sizing:border-box;width:350px;max-width:calc(100vw - 32px);max-height:85vh;overflow:auto;padding:12px;background:#20242c;color:white;z-index:999998;border-radius:10px;font:13px/1.5 sans-serif;box-shadow:0 2px 12px #0006";
     const title = document.createElement("strong");
-    title.textContent = "Stove Daily Companion · 1.0.23";
+    title.textContent = "Stove Daily Companion · 1.0.29";
     panel.append(title);
     summary = document.createElement("div");
     summary.textContent =
@@ -2022,13 +2524,28 @@
     window.addEventListener("pagehide", () => {
       if (running) stop();
     });
+    window.addEventListener("keydown", (e) => {
+      if (
+        e.ctrlKey &&
+        e.altKey &&
+        e.shiftKey &&
+        !e.metaKey &&
+        !e.repeat &&
+        (e.code === "KeyD" || e.key?.toLowerCase() === "d")
+      ) {
+        e.preventDefault();
+        if (running) return;
+        log("단축키(Ctrl+Alt+Shift+D)로 일일 보상 실행을 시작합니다.");
+        if (failedTasks().length) retryTask(failedTasks().map((t) => t.id));
+        else start(false);
+      }
+    });
     if (
       location.hostname === "reward.onstove.com" &&
       location.pathname === "/ko/event"
     ) {
-      const launchId = new URLSearchParams(location.hash.slice(1)).get(
-        "stoveLaunch",
-      );
+      const hashParams = new URLSearchParams(location.hash.slice(1));
+      const launchId = hashParams.get("stoveLaunch");
       if (launchId) {
         const key = PREFIX + "launch:" + launchId;
         const launch = GM_getValue(key, null);
@@ -2046,6 +2563,31 @@
           log(
             "실행 요청이 만료되었거나 이미 사용되었습니다. 실행 버튼을 다시 누르세요.",
           );
+        return;
+      }
+      const autoRunRaw = hashParams.get("stoveAutoRun");
+      if (autoRunRaw && /^\d{13}$/.test(autoRunRaw)) {
+        const ts = Number(autoRunRaw);
+        const usedKey = PREFIX + "autoRunUsed";
+        const lastUsed = GM_getValue(usedKey, 0);
+        try {
+          window.history.replaceState(
+            null,
+            "",
+            location.pathname + location.search,
+          );
+        } catch (_) {}
+        if (
+          ts > lastUsed &&
+          Date.now() - ts >= -5000 &&
+          Date.now() - ts < 60000
+        ) {
+          GM_setValue(usedKey, ts);
+          log("자동 실행 요청(#stoveAutoRun)으로 일일 보상을 시작합니다.");
+          start(false);
+        } else {
+          log("만료되었거나 이미 처리된 자동 실행 요청입니다.");
+        }
         return;
       }
       const pending = sessionStorage.getItem(PREFIX + "continue");
