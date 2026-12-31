@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Stove Daily Companion
 // @namespace    stove-daily-companion
-// @version      1.0.29
+// @version      1.0.30
 // @updateURL    https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @downloadURL  https://raw.githubusercontent.com/mihile/stove-daily-companion/main/stove-daily-companion.user.js
 // @supportURL   https://github.com/mihile/stove-daily-companion/issues
@@ -1653,12 +1653,123 @@
       return null;
     }
   }
+  function cleanShopLabel(raw, fallback = "") {
+    return (
+      String(raw || "")
+        .replace(/<br\s*\/?>/gi, " ")
+        .replace(/<[^>]+>/g, "")
+        .replace(/&amp;/gi, "&")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim() || fallback
+    );
+  }
+  function dailyShopRewardType(itemType) {
+    const t = String(itemType || "").toUpperCase();
+    return t === "FLAKE" ? "flake" : "coupon";
+  }
   async function runShopApi(task, scan = false) {
     check();
     const info = await dailyShopApi(`/${month()}/services/${task.game}`);
     if (!info?.ok || info.json?.code !== 0 || !info.json?.value) return null;
     const v = info.json.value;
+    const safeAccTypes = new Set([
+      "FLAKE",
+      "COUPON",
+      "POINT",
+      "BOX",
+      "INDIE_SALE_COUPON",
+      "INDIE_GAME_COUPON",
+      "IN_GAME_COUPON",
+    ]);
     const rewards = v.daily_attendances?.rewards;
+    const accPlays = v.accumulated_plays?.rewards;
+    if (
+      (!Array.isArray(rewards) || !rewards.length) &&
+      Array.isArray(accPlays) &&
+      accPlays.length
+    ) {
+      if (v.event_ended) return result("완료됨", "이벤트 종료 · 건너뜀");
+      if (v.event_not_started)
+        return result("완료됨", "이벤트 시작 전 · 건너뜀");
+      const totalPlayDays = Number(v.accumulated_plays?.total_play_days || 0);
+      let received = 0,
+        alreadyDone = 0,
+        available = 0;
+      const names = [];
+      for (const m of accPlays) {
+        check();
+        if (m.is_received) {
+          alreadyDone++;
+          continue;
+        }
+        if (m.sold_out) continue;
+        const need = Number(m.rewardable_days || 0);
+        const days = Number(m.play_days ?? totalPlayDays);
+        const eligible =
+          m.eligible != null ? !!m.eligible : need > 0 && days >= need;
+        if (!eligible) continue;
+        available++;
+        if (scan) {
+          names.push(cleanShopLabel(m.item_name, `${need}일차`));
+          continue;
+        }
+        const mType = String(m.item_type || "").toUpperCase();
+        if (!safeAccTypes.has(mType) || m.has_game_character || m.product_no)
+          return null;
+        const mrt = dailyShopRewardType(mType);
+        const accRes = await dailyShopApi(
+          `/attendances/accumulate-play/${encodeURIComponent(mrt)}?item_no=${encodeURIComponent(m.item_no)}`,
+          "POST",
+          { item_no: m.item_no },
+        );
+        if (!accRes?.json) return null;
+        const accCode = Number(accRes.json.code);
+        if (accCode === 0) {
+          received++;
+          names.push(cleanShopLabel(m.item_name, `${need}일차`));
+        } else if (accCode === 90514) {
+          alreadyDone++;
+        } else if (accCode === 90513 || accCode === 90515) {
+          return result(
+            "확인 필요",
+            "누적 플레이 일수가 반영되지 않았습니다. 게임 실행 후 다시 시도하세요.",
+          );
+        } else {
+          return null;
+        }
+      }
+      if (scan) {
+        if (available)
+          return result(
+            "수령 가능",
+            `누적 플레이 보상 ${available}개 수령 가능 · ${names.join(" / ")}`,
+          );
+        if (alreadyDone > 0)
+          return result(
+            "완료됨",
+            `누적 플레이 ${totalPlayDays}일 · 수령 완료 (${alreadyDone}/${accPlays.length})`,
+          );
+        return result(
+          "조건 미충족",
+          `누적 플레이 ${totalPlayDays}일 · 게임 실행 후 수령 가능`,
+        );
+      }
+      if (received > 0)
+        return result(
+          "완료됨",
+          `누적 플레이 보상 ${received}개 수령 (${totalPlayDays}일차) · ${names.join(" / ")}`,
+        );
+      if (alreadyDone > 0)
+        return result(
+          "완료됨",
+          `누적 플레이 ${totalPlayDays}일 · 보상 완료 확인 (${alreadyDone}/${accPlays.length})`,
+        );
+      return result(
+        "확인 필요",
+        `누적 플레이 ${totalPlayDays}일 · 받을 보상이 없습니다. 게임 실행 후 다시 시도하세요.`,
+      );
+    }
     if (!Array.isArray(rewards) || !rewards.length) {
       if (v.event_ended) return result("완료됨", "이벤트 종료 · 건너뜀");
       return null;
@@ -1686,13 +1797,13 @@
     } else if (scan) {
       daily = result(
         "수령 가능",
-        "오늘 출석: " + (todayReward.item_name || "수령 가능"),
+        "오늘 출석: " + cleanShopLabel(todayReward.item_name, "수령 가능"),
       );
     } else {
       const itemType = String(todayReward.item_type || "").toUpperCase();
       if (!itemType || itemType === "ITEMBOX" || todayReward.has_game_character)
         return null;
-      const rt = itemType.toLowerCase();
+      const rt = dailyShopRewardType(itemType);
       check();
       const claimed = await dailyShopApi(
         `/attendances/daily/${encodeURIComponent(rt)}?item_no=${encodeURIComponent(todayReward.item_no)}&reward_type=${encodeURIComponent(rt)}`,
@@ -1704,7 +1815,7 @@
       if (code === 0) {
         daily = result(
           "완료됨",
-          "즉시 출석 · " + (todayReward.item_name || "지급됨"),
+          "즉시 출석 · " + cleanShopLabel(todayReward.item_name, "지급됨"),
         );
         if (claimed.json.value?.total_attendance_days != null)
           totalDays = Number(claimed.json.value.total_attendance_days);
@@ -1724,14 +1835,6 @@
     let received = 0,
       available = 0;
     const names = [];
-    const safeAccTypes = new Set([
-      "FLAKE",
-      "COUPON",
-      "POINT",
-      "BOX",
-      "INDIE_SALE_COUPON",
-      "INDIE_GAME_COUPON",
-    ]);
     for (const m of accRewards) {
       check();
       if (m.is_received || m.sold_out) continue;
@@ -1743,7 +1846,7 @@
       const mType = String(m.item_type || "").toUpperCase();
       if (!safeAccTypes.has(mType) || m.has_game_character || m.product_no)
         return null;
-      const mrt = mType.toLowerCase();
+      const mrt = dailyShopRewardType(mType);
       const accRes = await dailyShopApi(
         `/attendances/accumulate/${encodeURIComponent(mrt)}?item_no=${encodeURIComponent(m.item_no)}`,
         "POST",
@@ -1753,7 +1856,7 @@
       const accCode = Number(accRes.json.code);
       if (accCode === 0 || accCode === 90514) {
         received++;
-        names.push(m.item_name || `${need}일 누적`);
+        names.push(cleanShopLabel(m.item_name, `${need}일 누적`));
       } else {
         return null;
       }
@@ -2336,7 +2439,7 @@
     panel.style.cssText =
       "position:fixed;left:16px;bottom:16px;box-sizing:border-box;width:350px;max-width:calc(100vw - 32px);max-height:85vh;overflow:auto;padding:12px;background:#20242c;color:white;z-index:999998;border-radius:10px;font:13px/1.5 sans-serif;box-shadow:0 2px 12px #0006";
     const title = document.createElement("strong");
-    title.textContent = "Stove Daily Companion · 1.0.29";
+    title.textContent = "Stove Daily Companion · 1.0.30";
     panel.append(title);
     summary = document.createElement("div");
     summary.textContent =

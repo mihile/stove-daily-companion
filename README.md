@@ -1,6 +1,6 @@
 # Stove Daily Companion
 
-![Version](https://img.shields.io/badge/version-1.0.29-176bc0)
+![Version](https://img.shields.io/badge/version-1.0.30-176bc0)
 ![Platform](https://img.shields.io/badge/userscript-Tampermonkey-00485b)
 ![License](https://img.shields.io/badge/license-MIT-green)
 

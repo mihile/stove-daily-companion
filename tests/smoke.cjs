@@ -3059,6 +3059,149 @@ function drawFixture(
     assert.match(r2.detail, /플레이 기록/);
     f.close();
   });
+  await test("runShopApi: 누적 플레이 출석(ACCUMULATED_PLAY_SYSTEM)과 쿠폰 rewardType(coupon) 매핑 처리", async () => {
+    const f = fixture();
+    f.doc.cookie = "SUAT=test-token-789";
+    const calls = [];
+    f.w.fetch = async (url, opts) => {
+      calls.push({ url, method: opts.method });
+      if (opts.method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              code: 0,
+              value: {
+                attendance_type: "ACCUMULATED_PLAY_SYSTEM",
+                event_ended: false,
+                daily_attendances: { rewards: [] },
+                accumulated_attendances: { rewards: [] },
+                accumulated_plays: {
+                  total_play_days: 3,
+                  rewards: [
+                    {
+                      item_no: 80,
+                      item_type: "FLAKE",
+                      item_name: "1,000 플레이크 &amp; 아우루 5,000",
+                      rewardable_days: 1,
+                      play_days: 3,
+                      eligible: true,
+                      is_received: false,
+                    },
+                    {
+                      item_no: 82,
+                      item_type: "IN_GAME_COUPON",
+                      item_name: "마작일번가<br>3,000원 할인 쿠폰",
+                      rewardable_days: 3,
+                      play_days: 3,
+                      eligible: true,
+                      is_received: false,
+                    },
+                    {
+                      item_no: 83,
+                      item_type: "FLAKE",
+                      item_name: "4일차 보상",
+                      rewardable_days: 4,
+                      play_days: 3,
+                      eligible: false,
+                      is_received: false,
+                    },
+                  ],
+                },
+              },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { code: 0, value: {} };
+        },
+      };
+    };
+    const scanRes = await f.h.runShopApi({ id: "riichi", game: "RIICHICITY_IND" }, true);
+    assert.equal(scanRes.state, "수령 가능");
+    assert.match(scanRes.detail, /2개 수령 가능.*1,000 플레이크 & 아우루 5,000/);
+
+    calls.length = 0;
+    const claimRes = await f.h.runShopApi({ id: "riichi", game: "RIICHICITY_IND" }, false);
+    assert.equal(claimRes.state, "완료됨");
+    assert.match(claimRes.detail, /누적 플레이 보상 2개 수령.*마작일번가 3,000원 할인 쿠폰/);
+    assert.equal(calls.length, 3);
+    assert.match(calls[1].url, /\/attendances\/accumulate-play\/flake\?item_no=80$/);
+    assert.match(calls[2].url, /\/attendances\/accumulate-play\/coupon\?item_no=82$/);
+
+    // 플레이 0일 미충족 시 확인 필요 반환
+    f.w.fetch = async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          code: 0,
+          value: {
+            attendance_type: "ACCUMULATED_PLAY_SYSTEM",
+            daily_attendances: { rewards: [] },
+            accumulated_plays: {
+              total_play_days: 0,
+              rewards: [
+                {
+                  item_no: 80,
+                  item_type: "FLAKE",
+                  item_name: "1,000 플레이크",
+                  rewardable_days: 1,
+                  play_days: 0,
+                  eligible: false,
+                  is_received: false,
+                },
+              ],
+            },
+          },
+        };
+      },
+    });
+    const zeroRes = await f.h.runShopApi({ id: "riichi", game: "RIICHICITY_IND" }, false);
+    assert.equal(zeroRes.state, "확인 필요");
+    assert.match(zeroRes.detail, /누적 플레이 0일/);
+
+    // INDIE_SALE_COUPON 일일 출석도 /daily/coupon 으로 호출
+    calls.length = 0;
+    f.w.fetch = async (url, opts) => {
+      calls.push({ url, method: opts.method });
+      if (opts.method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              code: 0,
+              value: {
+                daily_attendances: {
+                  rewards: [
+                    {
+                      item_no: 2487,
+                      item_type: "INDIE_SALE_COUPON",
+                      item_name: "매일 100원",
+                      eligible: true,
+                      is_received: false,
+                    },
+                  ],
+                },
+                accumulated_attendances: { total_attendance_days: 1, rewards: [] },
+              },
+            };
+          },
+        };
+      }
+      return { ok: true, status: 200, async json() { return { code: 0, value: {} }; } };
+    };
+    const couponRes = await f.h.runShopApi({ id: "indie", game: "STOVEINDIE" }, false);
+    assert.equal(couponRes.state, "완료됨");
+    assert.match(calls[1].url, /\/attendances\/daily\/coupon\?item_no=2487&reward_type=coupon$/);
+    f.close();
+  });
   await test("runMissionsApi: 방문·TAPS 미션을 탭 없이 API로 병렬 완료/수령하고 미충족 미션은 구분", async () => {
     const f = fixture();
     f.h.init();

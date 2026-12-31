@@ -1,6 +1,6 @@
 ﻿param(
-    [int]$RiichiHoldSeconds = 1,
-    [int]$AquariumHoldSeconds = 1,
+    [int]$RiichiHoldSeconds = 0,
+    [int]$AquariumHoldSeconds = 0,
     [int]$LaunchTimeoutSeconds = 90,
     [switch]$SkipGames,
     [switch]$DryRun,
@@ -559,6 +559,29 @@ public static class StoveAutoWin32 {
         }
     }
 
+    function Set-UnityTinyWindowPrefs {
+        $targets = @(
+            "HKCU:\Software\HappyWoods\RiichiCity",
+            "HKCU:\Software\devdup\underaquarium"
+        )
+        $prefs = @{
+            "Screenmanager Fullscreen mode_h3630240806"            = 3
+            "Screenmanager Resolution Use Native_h1405027254"      = 0
+            "Screenmanager Resolution Width_h182942802"            = 320
+            "Screenmanager Resolution Height_h2627697771"          = 240
+            "Screenmanager Resolution Window Width_h2524650974"    = 320
+            "Screenmanager Resolution Window Height_h1684712807"   = 240
+        }
+        foreach ($regPath in $targets) {
+            if (-not (Test-Path $regPath)) { continue }
+            foreach ($entry in $prefs.GetEnumerator()) {
+                try {
+                    New-ItemProperty -Path $regPath -Name $entry.Key -Value $entry.Value -PropertyType DWord -Force | Out-Null
+                } catch {}
+            }
+        }
+    }
+
     function Close-GameProcessFast {
         param([string]$DisplayName, [string]$ProcessName)
         $procs = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
@@ -607,7 +630,11 @@ public static class StoveAutoWin32 {
                     Restore-UserFocus -AnchorHwnd $UserAnchorRef.Value
                     if (-not $w.WindowDetectedAt) {
                         $w.WindowDetectedAt = Get-Date
-                        Write-Step "[$($w.DisplayName)] 창 감지됨 -> 최소화 후 $($w.HoldSeconds)초 유지"
+                        if ($w.HoldSeconds -le 0) {
+                            Write-Step "[$($w.DisplayName)] 창 감지됨 -> 즉시 종료"
+                        } else {
+                            Write-Step "[$($w.DisplayName)] 창 감지됨 -> 최소화 후 $($w.HoldSeconds)초 유지"
+                        }
                     }
                 }
 
@@ -734,6 +761,8 @@ public static class StoveAutoWin32 {
 
     function Invoke-StoveGamesConcurrent {
         param([IntPtr]$StoveHwnd, [int]$RiichiHold, [int]$AquariumHold, [int]$TimeoutSeconds, [ref]$UserAnchorRef)
+
+        Set-UnityTinyWindowPrefs
 
         $watchers = @(
             [PSCustomObject]@{
